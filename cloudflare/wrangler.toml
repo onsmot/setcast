@@ -19,6 +19,6 @@ GITHUB_WORKFLOW_FILE = "setcast-worker.yml"
 # database_id = "PASTE_YOUR_D1_DATABASE_ID"
 
 # Legacy KV fallback (используется только для telegram_forwards, если D1 ещё не привязана)
-[[kv_namespaces]]
+[[d1_databases]]
 binding = "DB"
 database_id = "f7eedda8-f6e0-49b6-bab1-f58332202ebe"
