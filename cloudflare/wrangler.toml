@@ -1,0 +1,16 @@
+name = "setcast-worker"
+main = "worker.ts"
+compatibility_date = "2025-01-01"
+
+[triggers]
+crons = ["*/30 * * * *"]
+
+[vars]
+GITHUB_BRANCH = "main"
+GITHUB_WORKFLOW_FILE = "setcast-worker.yml"
+
+# Create a KV namespace with: npx wrangler kv namespace create SETCAST_KV
+# and paste the generated id below before running: npx wrangler deploy
+[[kv_namespaces]]
+binding = "SETCAST_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"

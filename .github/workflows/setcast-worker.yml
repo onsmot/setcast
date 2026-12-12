@@ -1,0 +1,65 @@
+name: SetCast Worker (yt-dlp + ffmpeg + MTProto)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode (poll or single)'
+        required: true
+        default: 'poll'
+        type: choice
+        options:
+          - poll
+          - single
+      tracklist_url:
+        description: '1001Tracklists URL (when mode=single)'
+        required: false
+        default: ''
+        type: string
+      notify_chat_id:
+        description: 'Optional Telegram chat ID for completion reply'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: setcast-worker
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install system media tools (ffmpeg)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run SetCast Worker
+        env:
+          WORKER_MODE: ${{ github.event.inputs.mode || 'poll' }}
+          TRACKLIST_URL: ${{ github.event.inputs.tracklist_url || '' }}
+          NOTIFY_CHAT_ID: ${{ github.event.inputs.notify_chat_id || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_MTPROTO_SESSION: ${{ secrets.TELEGRAM_MTPROTO_SESSION }}
+          CF_STATE_URL: ${{ secrets.CF_STATE_URL }}
+          CF_STATE_SECRET: ${{ secrets.CF_STATE_SECRET }}
+          TRACKLISTS_PROXY_URL: ${{ secrets.TRACKLISTS_PROXY_URL }}
+          AUDIO_FORMAT: 'mp3'
+          PUBLISH_MODE: 'photo_then_audio'
+          MAX_PER_RUN: '3'
+        run: npx tsx scripts/gh-worker.ts
