@@ -7,6 +7,7 @@ crons = ["*/30 * * * *"]
 
 [vars]
 GITHUB_BRANCH = "main"
+GITHUB_REPO: "onsmot/setcast"
 GITHUB_WORKFLOW_FILE = "setcast-worker.yml"
 
 # Cloudflare D1 SQL Database (общая SQL-база вместо KV):
