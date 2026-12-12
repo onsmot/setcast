@@ -16,3 +16,7 @@ GITHUB_WORKFLOW_FILE = "setcast-worker.yml"
 [[d1_databases]]
 binding = "DB"
 database_id = "f7eedda8-f6e0-49b6-bab1-f58332202ebe"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
