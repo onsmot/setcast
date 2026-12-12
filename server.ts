@@ -837,6 +837,7 @@ async function startServer() {
         settings: getSettings(),
         jobs,
         autoPollStatus: { lastPollAt, lastPollResult },
+        youtubeCookies: getYouTubeCookiesStatus(),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Не удалось подключить Cloudflare D1';
@@ -863,6 +864,7 @@ async function startServer() {
         settings: getSettings(),
         jobs,
         autoPollStatus: { lastPollAt, lastPollResult },
+        youtubeCookies: getYouTubeCookiesStatus(),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Ошибка синхронизации';
@@ -1029,14 +1031,16 @@ async function startServer() {
     }
   });
 
-  app.get('/api/youtube/cookies', (_req, res) => {
+  app.get('/api/youtube/cookies', async (_req, res) => {
+    await syncFromCloudDb({ onJobsSynced: replaceJobsMapFromDb });
     res.json({ cookies: getYouTubeCookiesStatus() });
   });
 
-  app.post('/api/youtube/cookies', (req, res) => {
+  app.post('/api/youtube/cookies', async (req, res) => {
     try {
       const content = typeof req.body?.content === 'string' ? req.body.content : '';
       const cookies = setYouTubeCookies(content);
+      await flushCloudWrites();
       res.json({ cookies });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Не удалось сохранить cookies.txt';
@@ -1044,8 +1048,9 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/youtube/cookies', (_req, res) => {
+  app.delete('/api/youtube/cookies', async (_req, res) => {
     const cookies = clearYouTubeCookies();
+    await flushCloudWrites();
     res.json({ cookies });
   });
 

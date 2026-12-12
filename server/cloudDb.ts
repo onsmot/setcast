@@ -335,10 +335,16 @@ export async function connectAndSyncCloudDb(
     ok?: boolean;
     d1?: boolean;
   };
+  if (typeof healthData.d1 !== 'boolean') {
+    runtimeD1Ready = false;
+    throw new Error(
+      'На этом URL всё ещё запущена старая версия Cloudflare Worker (без D1 и маршрутов /db/*). Обновите cloudflare/worker.ts в GitHub (onsmot/setcast) и передеплойте Worker в Cloudflare.',
+    );
+  }
   if (healthData.d1 === false) {
     runtimeD1Ready = false;
     throw new Error(
-      'Worker работает, но к нему не подключена база D1 (binding "DB"). Создайте D1 в Cloudflare → Storage & Databases → D1 и привяжите её в Worker → Settings → Bindings с именем DB.',
+      'Worker обновлён, но к нему не подключена база D1 (binding "DB"). Создайте D1 в Cloudflare → Storage & Databases → D1 и привяжите её в Worker → Settings → Bindings с именем DB.',
     );
   }
 
@@ -349,6 +355,11 @@ export async function connectAndSyncCloudDb(
   });
   if (bootRes.status === 401) {
     throw new Error('Неверный STATE_SECRET (HTTP 401). Проверьте секрет в Cloudflare Worker.');
+  }
+  if (bootRes.status === 404) {
+    throw new Error(
+      'Маршрут /db/bootstrap не найден (HTTP 404): в Cloudflare всё ещё задеплоена старая версия Worker без D1.',
+    );
   }
   if (!bootRes.ok) {
     const errJson = (await bootRes.json().catch(() => ({}))) as { error?: string };

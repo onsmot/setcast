@@ -307,29 +307,48 @@ export function getScraperProxyStatus(): ScraperProxyStatus {
   };
 }
 
-export function getYouTubeCookiesPath(): string | undefined {
+function getEffectiveYouTubeCookies(): { content: string; lineCount: number; updatedAt?: string } | null {
   const stored = getDbYouTubeCookies();
-  if (!stored?.content) return undefined;
-  if (!fs.existsSync(YOUTUBE_COOKIES_PATH)) {
-    try {
-      fs.mkdirSync(path.dirname(YOUTUBE_COOKIES_PATH), { recursive: true });
-      fs.writeFileSync(YOUTUBE_COOKIES_PATH, stored.content, { mode: 0o600, encoding: 'utf8' });
-    } catch {
-      return undefined;
-    }
+  if (stored?.content) {
+    return stored;
   }
-  return YOUTUBE_COOKIES_PATH;
+  const envRaw = process.env.YOUTUBE_COOKIES?.trim();
+  if (!envRaw) return null;
+  const normalized = envRaw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  const lines = normalized.split('\n').filter((l) => l.trim() && !l.trim().startsWith('#') && l.includes('\t'));
+  const finalText = normalized.startsWith('#') ? `${normalized}\n` : `# Netscape HTTP Cookie File\n${normalized}\n`;
+  return {
+    content: finalText,
+    lineCount: lines.length || normalized.split('\n').length,
+  };
+}
+
+export function getYouTubeCookiesPath(): string | undefined {
+  const effective = getEffectiveYouTubeCookies();
+  if (!effective?.content) return undefined;
+  try {
+    const currentOnDisk = fs.existsSync(YOUTUBE_COOKIES_PATH)
+      ? fs.readFileSync(YOUTUBE_COOKIES_PATH, 'utf8')
+      : null;
+    if (currentOnDisk !== effective.content) {
+      fs.mkdirSync(path.dirname(YOUTUBE_COOKIES_PATH), { recursive: true });
+      fs.writeFileSync(YOUTUBE_COOKIES_PATH, effective.content, { mode: 0o600, encoding: 'utf8' });
+    }
+    return YOUTUBE_COOKIES_PATH;
+  } catch {
+    return undefined;
+  }
 }
 
 export function getYouTubeCookiesStatus(): YouTubeCookiesStatus {
-  const stored = getDbYouTubeCookies();
-  if (!stored?.content) {
+  const effective = getEffectiveYouTubeCookies();
+  if (!effective?.content) {
     return { configured: false, lineCount: 0 };
   }
   return {
     configured: true,
-    lineCount: stored.lineCount,
-    updatedAt: stored.updatedAt || undefined,
+    lineCount: effective.lineCount,
+    updatedAt: effective.updatedAt || undefined,
   };
 }
 

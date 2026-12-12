@@ -285,6 +285,7 @@ export interface CloudSyncResponse {
     lastPollAt: string | null;
     lastPollResult: { scanned: number; enqueued: number } | null;
   };
+  youtubeCookies?: YouTubeCookiesStatus;
 }
 
 export function fetchCloudDbConfig() {

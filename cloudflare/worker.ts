@@ -249,7 +249,9 @@ export default {
       if (request.method === 'GET' && url.pathname === '/db/bootstrap') {
         const [settingsRows, historyRows, trackedRows, seenRows, jobRows] = await Promise.all([
           db
-            .prepare("SELECT key, value FROM settings WHERE key IN ('app_settings', 'autopoll_state')")
+            .prepare(
+              "SELECT key, value FROM settings WHERE key IN ('app_settings', 'autopoll_state', 'youtube_cookies')",
+            )
             .all<{ key: string; value: string }>(),
           db.prepare('SELECT data FROM history ORDER BY published_at DESC').all<{ data: string }>(),
           db.prepare('SELECT data FROM tracked_releases ORDER BY updated_at ASC').all<{ data: string }>(),
@@ -273,9 +275,11 @@ export default {
 
         let settings: unknown = null;
         let autoPollState: unknown = null;
+        let youtubeCookies: unknown = null;
         for (const row of settingsRows.results) {
           if (row.key === 'app_settings') settings = parseJsonSafe(row.value, null);
           if (row.key === 'autopoll_state') autoPollState = parseJsonSafe(row.value, null);
+          if (row.key === 'youtube_cookies') youtubeCookies = parseJsonSafe(row.value, null);
         }
 
         const history = historyRows.results
@@ -291,6 +295,7 @@ export default {
         return jsonResponse({
           settings,
           autoPollState,
+          youtubeCookies,
           history,
           tracked,
           seen: seenRows.results,
@@ -301,8 +306,16 @@ export default {
       // PUT /db/settings
       if (request.method === 'PUT' && url.pathname === '/db/settings') {
         const body = (await request.json().catch(() => ({}))) as { key?: string; value?: unknown };
-        if (body.key !== 'app_settings' && body.key !== 'autopoll_state') {
+        if (
+          body.key !== 'app_settings' &&
+          body.key !== 'autopoll_state' &&
+          body.key !== 'youtube_cookies'
+        ) {
           return jsonResponse({ error: 'Invalid settings key' }, 400);
+        }
+        if (body.key === 'youtube_cookies' && body.value == null) {
+          await db.prepare("DELETE FROM settings WHERE key = 'youtube_cookies'").run();
+          return jsonResponse({ ok: true });
         }
         await db
           .prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)')
@@ -490,6 +503,7 @@ export default {
         const body = (await request.json().catch(() => ({}))) as {
           settings?: unknown;
           autoPollState?: unknown;
+          youtubeCookies?: unknown;
           history?: Array<{ tracklistId?: string; publishedAt?: string }>;
           tracked?: Array<{ tracklistId?: string; updatedAt?: string }>;
           seen?: Array<{
@@ -525,6 +539,13 @@ export default {
             db
               .prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('autopoll_state', ?)")
               .bind(JSON.stringify(body.autoPollState)),
+          );
+        }
+        if (body.youtubeCookies) {
+          stmts.push(
+            db
+              .prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('youtube_cookies', ?)")
+              .bind(JSON.stringify(body.youtubeCookies)),
           );
         }
         for (const rec of body.history || []) {
@@ -801,6 +822,38 @@ export default {
   },
 
   async scheduled(_event: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(dispatchGitHubWorkflow(env, { mode: 'poll' }));
+    ctx.waitUntil(
+      (async () => {
+        const result = await dispatchGitHubWorkflow(env, { mode: 'poll' });
+        const nowIso = new Date().toISOString();
+        if (result.ok) {
+          console.log(`[cron] Dispatched GitHub Actions poll at ${nowIso}`);
+        } else {
+          console.error(
+            `[cron] Failed to dispatch GitHub Actions (HTTP ${result.status}): ${result.detail || ''}`,
+          );
+          if (env.TELEGRAM_BOT_TOKEN && env.ALLOWED_CHAT_ID) {
+            await sendTelegramMessage(
+              env.TELEGRAM_BOT_TOKEN,
+              env.ALLOWED_CHAT_ID.trim(),
+              `Крон SetCast не смог запустить GitHub Actions (HTTP ${result.status}): ${escapeHtml(result.detail || '')}`,
+            ).catch(() => {});
+          }
+        }
+        if (env.DB) {
+          try {
+            await ensureD1Schema(env.DB);
+            await env.DB.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)')
+              .bind(
+                'last_cron_dispatch',
+                JSON.stringify({ at: nowIso, ok: result.ok, status: result.status }),
+              )
+              .run();
+          } catch {
+            // ignore D1 logging errors inside cron
+          }
+        }
+      })(),
+    );
   },
 };

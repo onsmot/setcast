@@ -16,7 +16,7 @@ export interface SeenTracklistRow {
 }
 
 export interface CloudMutationHooks {
-  onSaveSettings?: (key: 'app_settings' | 'autopoll_state', value: unknown) => void;
+  onSaveSettings?: (key: 'app_settings' | 'autopoll_state' | 'youtube_cookies', value: unknown) => void;
   onSaveHistory?: (record: PublishedRecord) => void;
   onDeleteHistory?: (tracklistId: string) => void;
   onClearHistory?: () => void;
@@ -304,11 +304,17 @@ export function getDbYouTubeCookies(): StoredYouTubeCookies | null {
 export function saveDbYouTubeCookies(cookies: StoredYouTubeCookies | null): void {
   if (!cookies || !cookies.content) {
     db.prepare("DELETE FROM settings WHERE key = 'youtube_cookies'").run();
+    if (!suppressCloudHooks) {
+      cloudHooks?.onSaveSettings?.('youtube_cookies', null);
+    }
     return;
   }
   db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('youtube_cookies', ?)").run(
     JSON.stringify(cookies),
   );
+  if (!suppressCloudHooks) {
+    cloudHooks?.onSaveSettings?.('youtube_cookies', cookies);
+  }
 }
 
 export interface CloudSyncStoredConfig {
@@ -613,6 +619,7 @@ export function loadLocalSnapshotForCloudSync() {
   return {
     settings: getDbSettings(),
     autoPollState: getDbAutoPollState(),
+    youtubeCookies: getDbYouTubeCookies(),
     history: loadDbHistory(),
     tracked: getDbTrackedReleases(),
     seen: loadDbSeenTracklists(500),
@@ -623,6 +630,7 @@ export function loadLocalSnapshotForCloudSync() {
 export function applyCloudBootstrapToLocalDb(data: {
   settings?: Partial<AppSettings> | null;
   autoPollState?: Partial<AutoPollState> | null;
+  youtubeCookies?: Partial<StoredYouTubeCookies> | null;
   history?: PublishedRecord[];
   tracked?: TrackedRelease[];
   seen?: Array<{
@@ -660,6 +668,18 @@ export function applyCloudBootstrapToLocalDb(data: {
             lastPollResult: data.autoPollState.lastPollResult || null,
           }),
         );
+      }
+
+      if (data.youtubeCookies && typeof data.youtubeCookies === 'object' && data.youtubeCookies.content) {
+        db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('youtube_cookies', ?)").run(
+          JSON.stringify({
+            content: String(data.youtubeCookies.content),
+            lineCount: Number(data.youtubeCookies.lineCount) || 0,
+            updatedAt: String(data.youtubeCookies.updatedAt || ''),
+          }),
+        );
+      } else if (data.youtubeCookies === null) {
+        db.prepare("DELETE FROM settings WHERE key = 'youtube_cookies'").run();
       }
 
       if (Array.isArray(data.history)) {

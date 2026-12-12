@@ -1251,6 +1251,9 @@ export default function App() {
                 setSettings(res.settings);
                 setJobs(res.jobs);
                 setAutoPollStatus(res.autoPollStatus);
+                if (res.youtubeCookies) {
+                  setYoutubeCookiesStatus(res.youtubeCookies);
+                }
                 return res.cloud;
               }}
               onSyncCloudDb={async () => {
@@ -1261,6 +1264,9 @@ export default function App() {
                 setSettings(res.settings);
                 setJobs(res.jobs);
                 setAutoPollStatus(res.autoPollStatus);
+                if (res.youtubeCookies) {
+                  setYoutubeCookiesStatus(res.youtubeCookies);
+                }
                 return res.cloud;
               }}
               onDisconnectCloudDb={async () => {
