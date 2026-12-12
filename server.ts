@@ -26,7 +26,16 @@ import {
   removeJob,
   restorePendingJobsFromDb,
   runAutoPollOnce,
+  syncTrackedStateFromRecord,
 } from './server/jobRunner.ts';
+import {
+  connectAndSyncCloudDb,
+  disconnectCloudDb,
+  flushCloudWrites,
+  getCloudDbStatus,
+  isCloudDbConfigured,
+  syncFromCloudDb,
+} from './server/cloudDb.ts';
 import { getDbAutoPollState, saveDbAutoPollState } from './server/db.ts';
 import {
   clearScraperRateLimit,
@@ -59,6 +68,7 @@ import {
   jobFilesMap,
   jobsMap,
   loadState,
+  replaceJobsMapFromDb,
   setMtprotoConfig,
   setRuntimeScraperProxyUrl,
   setRuntimeTelegramCredentials,
@@ -80,7 +90,6 @@ import {
 const PORT = 3000;
 
 loadState();
-restorePendingJobsFromDb();
 
 const savedPollState = getDbAutoPollState();
 let pollTimer: NodeJS.Timeout | null = null;
@@ -128,6 +137,15 @@ async function verifyTelegramOnBoot(): Promise<void> {
 }
 
 async function startServer() {
+  if (isCloudDbConfigured()) {
+    await syncFromCloudDb({ force: true, onJobsSynced: replaceJobsMapFromDb });
+    const freshPollState = getDbAutoPollState();
+    lastPollAt = freshPollState.lastPollAt;
+    lastPollResult = freshPollState.lastPollResult;
+    rescheduleAutoPoll();
+  }
+  restorePendingJobsFromDb();
+
   void verifyTelegramOnBoot();
   startTelegramBotPolling({
     getCredentials: getTelegramCredentials,
@@ -137,6 +155,7 @@ async function startServer() {
         sendToTelegram: true,
       }),
     getLatestList: () => fetchLatestTracklists(),
+    shouldPoll: () => !isCloudDbConfigured(),
   });
 
   const app = express();
@@ -169,6 +188,7 @@ async function startServer() {
 
   app.get('/api/tracklists', async (req, res) => {
     try {
+      await syncFromCloudDb({ onJobsSynced: replaceJobsMapFromDb });
       const genre = typeof req.query.genre === 'string' ? req.query.genre : '';
       const onlyAudio = req.query.onlyAudio === 'true';
 
@@ -313,7 +333,8 @@ async function startServer() {
     }
   });
 
-  app.get('/api/jobs', (_req, res) => {
+  app.get('/api/jobs', async (_req, res) => {
+    await syncFromCloudDb({ onJobsSynced: replaceJobsMapFromDb });
     const jobs = Array.from(jobsMap.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
@@ -373,17 +394,19 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/jobs/:jobId', (req, res) => {
+  app.delete('/api/jobs/:jobId', async (req, res) => {
     const jobId = String(req.params.jobId || '').replace(/[^a-zA-Z0-9_-]/g, '');
     removeJob(jobId);
+    await flushCloudWrites();
     const jobs = Array.from(jobsMap.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
     res.json({ jobs });
   });
 
-  app.delete('/api/jobs', (_req, res) => {
+  app.delete('/api/jobs', async (_req, res) => {
     clearFinishedJobs();
+    await flushCloudWrites();
     const jobs = Array.from(jobsMap.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
@@ -426,7 +449,8 @@ async function startServer() {
     res.json({ parts });
   });
 
-  app.get('/api/history', (_req, res) => {
+  app.get('/api/history', async (_req, res) => {
+    await syncFromCloudDb({ onJobsSynced: replaceJobsMapFromDb });
     res.json({ history: getHistory() });
   });
 
@@ -479,6 +503,7 @@ async function startServer() {
         removeFinishedJobsByTracklistId(id || rawId);
       }
 
+      await flushCloudWrites();
       const jobs = Array.from(jobsMap.values()).sort(
         (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
       );
@@ -495,9 +520,10 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/history', (_req, res) => {
+  app.delete('/api/history', async (_req, res) => {
     clearHistory();
     clearFinishedJobs();
+    await flushCloudWrites();
     const jobs = Array.from(jobsMap.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
@@ -632,6 +658,10 @@ async function startServer() {
         telegramAudioMessageId: tgUpdate.audioMessageId,
         telegramTracklistTarget: tgUpdate.tracklistTarget,
       });
+      if (updatedRecord) {
+        syncTrackedStateFromRecord(updatedRecord);
+      }
+      await flushCloudWrites();
 
       res.json({
         record: updatedRecord,
@@ -727,6 +757,10 @@ async function startServer() {
         telegramAudioMessageId: tgUpdate.audioMessageId,
         telegramTracklistTarget: tgUpdate.tracklistTarget,
       });
+      if (updatedRecord) {
+        syncTrackedStateFromRecord(updatedRecord);
+      }
+      await flushCloudWrites();
 
       res.json({
         record: updatedRecord,
@@ -739,7 +773,11 @@ async function startServer() {
     }
   });
 
-  app.get('/api/settings', (_req, res) => {
+  app.get('/api/settings', async (_req, res) => {
+    await syncFromCloudDb({ onJobsSynced: replaceJobsMapFromDb });
+    const dbPollState = getDbAutoPollState();
+    lastPollAt = dbPollState.lastPollAt || lastPollAt;
+    lastPollResult = dbPollState.lastPollResult || lastPollResult;
     res.json({
       settings: getSettings(),
       autoPollStatus: {
@@ -749,7 +787,7 @@ async function startServer() {
     });
   });
 
-  app.put('/api/settings', (req, res) => {
+  app.put('/api/settings', async (req, res) => {
     const body = req.body || {};
     const updated = updateSettings({
       audioFormat: body.audioFormat === 'm4a' ? 'm4a' : body.audioFormat === 'mp3' ? 'mp3' : undefined,
@@ -773,7 +811,67 @@ async function startServer() {
       customFooter: typeof body.customFooter === 'string' ? body.customFooter.slice(0, 200) : undefined,
     });
     rescheduleAutoPoll();
+    await flushCloudWrites();
     res.json({ settings: updated });
+  });
+
+  app.get('/api/cloudflare/config', (_req, res) => {
+    res.json({ cloud: getCloudDbStatus() });
+  });
+
+  app.post('/api/cloudflare/config', async (req, res) => {
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const secret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
+      const cloud = await connectAndSyncCloudDb(url, secret, replaceJobsMapFromDb);
+      const pollState = getDbAutoPollState();
+      lastPollAt = pollState.lastPollAt;
+      lastPollResult = pollState.lastPollResult;
+      rescheduleAutoPoll();
+      const jobs = Array.from(jobsMap.values()).sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      );
+      res.json({
+        cloud,
+        history: getHistory(),
+        settings: getSettings(),
+        jobs,
+        autoPollStatus: { lastPollAt, lastPollResult },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Не удалось подключить Cloudflare D1';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/cloudflare/sync', async (_req, res) => {
+    try {
+      const ok = await syncFromCloudDb({ force: true, onJobsSynced: replaceJobsMapFromDb });
+      if (!ok) {
+        const status = getCloudDbStatus();
+        throw new Error(status.lastError || 'Не удалось синхронизироваться с Cloudflare D1');
+      }
+      const pollState = getDbAutoPollState();
+      lastPollAt = pollState.lastPollAt;
+      lastPollResult = pollState.lastPollResult;
+      const jobs = Array.from(jobsMap.values()).sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      );
+      res.json({
+        cloud: getCloudDbStatus(),
+        history: getHistory(),
+        settings: getSettings(),
+        jobs,
+        autoPollStatus: { lastPollAt, lastPollResult },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Ошибка синхронизации';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.delete('/api/cloudflare/config', (_req, res) => {
+    res.json({ cloud: disconnectCloudDb() });
   });
 
   app.get('/api/telegram/config', (_req, res) => {
@@ -956,6 +1054,7 @@ async function startServer() {
       lastPollAt = new Date().toISOString();
       lastPollResult = await runAutoPollOnce();
       saveDbAutoPollState({ lastPollAt, lastPollResult });
+      await flushCloudWrites();
       res.json({
         lastPollAt,
         lastPollResult,

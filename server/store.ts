@@ -9,6 +9,7 @@ import type {
   TelegramConfigStatus,
   YouTubeCookiesStatus,
 } from '../shared/types.ts';
+import { initCloudDbBridge } from './cloudDb.ts';
 import {
   clearDbHistory,
   deleteDbHistoryRecord,
@@ -40,7 +41,32 @@ const runtimeCredentials: {
 export const jobsMap = new Map<string, PublishJob>();
 export const jobFilesMap = new Map<string, string[]>();
 
+const ACTIVE_JOB_STATUSES = new Set(['queued', 'scraping', 'downloading', 'transcoding', 'uploading']);
+
+export function replaceJobsMapFromDb(dbJobs: PublishJob[]): void {
+  const localActive = new Map<string, PublishJob>();
+  for (const [id, job] of jobsMap.entries()) {
+    if (ACTIVE_JOB_STATUSES.has(job.status)) {
+      localActive.set(id, job);
+    }
+  }
+  jobsMap.clear();
+  for (const job of [...dbJobs].reverse()) {
+    if (localActive.has(job.id) && ACTIVE_JOB_STATUSES.has(job.status)) {
+      jobsMap.set(job.id, localActive.get(job.id)!);
+    } else {
+      jobsMap.set(job.id, job);
+    }
+  }
+  for (const [id, job] of localActive.entries()) {
+    if (!jobsMap.has(id)) {
+      jobsMap.set(id, job);
+    }
+  }
+}
+
 export function loadState(): void {
+  initCloudDbBridge();
   const savedJobs = loadDbJobs(50);
   // Load in chronological order (oldest first) so Map insertion order matches
   for (const job of [...savedJobs].reverse()) {

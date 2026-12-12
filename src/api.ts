@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   AudioFormat,
+  CloudDbStatus,
   GenreOption,
   MtprotoConfigStatus,
   PublishedRecord,
@@ -274,3 +275,38 @@ export function deleteYouTubeCookies() {
     method: 'DELETE',
   });
 }
+
+export interface CloudSyncResponse {
+  cloud: CloudDbStatus;
+  history: PublishedRecord[];
+  settings: AppSettings;
+  jobs: PublishJob[];
+  autoPollStatus: {
+    lastPollAt: string | null;
+    lastPollResult: { scanned: number; enqueued: number } | null;
+  };
+}
+
+export function fetchCloudDbConfig() {
+  return requestJson<{ cloud: CloudDbStatus }>('/api/cloudflare/config');
+}
+
+export function connectCloudDb(payload: { url: string; secret?: string }) {
+  return requestJson<CloudSyncResponse>('/api/cloudflare/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function syncCloudDbNow() {
+  return requestJson<CloudSyncResponse>('/api/cloudflare/sync', {
+    method: 'POST',
+  });
+}
+
+export function disconnectCloudDbApi() {
+  return requestJson<{ cloud: CloudDbStatus }>('/api/cloudflare/config', {
+    method: 'DELETE',
+  });
+}
+

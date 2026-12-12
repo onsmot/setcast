@@ -664,6 +664,10 @@ export async function publishToTelegram(params: {
   publishMode: PublishMode;
   settings: Pick<AppSettings, 'includeGenresHashtags' | 'includeSourceLink' | 'customFooter'>;
   mtproto?: TelegramMtprotoOptions;
+  resolveForward?: (
+    channelId: string,
+    channelMsgId: number,
+  ) => Promise<{ discussionChatId: number; discussionMessageId: number } | null>;
   onProgress?: (text: string) => void;
 }): Promise<{
   messageId: number;
@@ -699,6 +703,11 @@ export async function publishToTelegram(params: {
   let photoMessageId: number | undefined;
   let audioMessageId: number | undefined;
   let tracklistTarget: TelegramTracklistTarget | undefined;
+
+  const waitForForward = (anchorId: number, timeoutMs: number) =>
+    params.resolveForward
+      ? params.resolveForward(numericChannelId, anchorId)
+      : registerForwardWaiter(numericChannelId, anchorId, timeoutMs);
 
   const sendSingleAudio = async (
     audioPath: string,
@@ -880,7 +889,7 @@ export async function publishToTelegram(params: {
       );
       let commented = false;
       if (linkedChatId) {
-        const forwarded = await registerForwardWaiter(numericChannelId, commentAnchorId, 12000);
+        const forwarded = await waitForForward(commentAnchorId, 12000);
         if (forwarded) {
           try {
             const sentIds: number[] = [];
@@ -990,7 +999,7 @@ export async function publishToTelegram(params: {
       params.onProgress?.('Публикация треклиста в комментариях...');
       let commented = false;
       if (linkedChatId) {
-        const forwarded = await registerForwardWaiter(numericChannelId, firstAudioMsgId, 6000);
+        const forwarded = await waitForForward(firstAudioMsgId, 6000);
         if (forwarded) {
           try {
             const sentIds: number[] = [];
@@ -1079,7 +1088,7 @@ export async function publishToTelegram(params: {
     }
 
     if (linkedChatId && tracklistHtml && primaryMessageId) {
-      const forwarded = await registerForwardWaiter(numericChannelId, primaryMessageId, 10000);
+      const forwarded = await waitForForward(primaryMessageId, 10000);
       try {
         const sentIds: number[] = [];
         for (const chunk of splitTelegramChunks(tracklistHtml)) {
@@ -1149,10 +1158,18 @@ export async function attachAudioToPublishedPost(params: {
   const targetChannel = params.record.telegramChannelId || params.channelId;
   const { tracklistHtml, fullCaptionHtml } = buildTelegramPostTexts(params.details, params.settings);
   const hasTimecodes = hasTracklistTimecodes(params.details.tracks);
-  const useAudioCaption =
+  let finalTracklistHtml = tracklistHtml;
+  let useAudioCaption =
     hasTimecodes &&
-    Boolean(tracklistHtml) &&
-    tracklistHtml.length <= 1024;
+    Boolean(finalTracklistHtml) &&
+    finalTracklistHtml.length <= 1024;
+  if (hasTimecodes && finalTracklistHtml && finalTracklistHtml.length > 1024) {
+    const compacted = compactTracksText(finalTracklistHtml, 1010);
+    if (compacted.compactedText.length <= 1024) {
+      finalTracklistHtml = compacted.compactedText;
+      useAudioCaption = true;
+    }
+  }
 
   let firstAudioMsgId = 0;
   for (let i = 0; i < params.audioPaths.length; i++) {
@@ -1164,7 +1181,7 @@ export async function attachAudioToPublishedPost(params: {
     const caption =
       i === 0
         ? useAudioCaption
-          ? tracklistHtml
+          ? finalTracklistHtml
           : params.record.publishMode === 'photo_then_audio'
             ? ''
             : fullCaptionHtml.slice(0, 1024)
@@ -1562,6 +1579,18 @@ export async function updatePublishedTelegramPost(params: {
         placement: 'audio_caption',
         messageIds: [params.record.telegramMessageId],
       };
+    } else if (params.targetPlacement === 'audio_caption' && audioMessageId) {
+      tracklistTarget = {
+        chatId: numericChannelId,
+        placement: 'audio_caption',
+        messageIds: [audioMessageId],
+      };
+    } else if (params.targetPlacement === 'messages' && linkedChatId) {
+      tracklistTarget = {
+        chatId: linkedChatId,
+        placement: 'messages',
+        messageIds: [],
+      };
     } else if (
       params.record.telegramMessageId &&
       params.updateHeader &&
@@ -1893,12 +1922,17 @@ export function startTelegramBotPolling(handlers: {
   getCredentials: () => { token: string; channelId: string };
   onTracklistUrl: (url: string) => { title: string; id: string };
   getLatestList: () => Promise<Array<{ title: string; url: string; hasDownloadableSource: boolean }>>;
+  shouldPoll?: () => boolean;
 }): () => void {
   let stopped = false;
   let offset = 0;
 
   const loop = async () => {
     while (!stopped) {
+      if (handlers.shouldPoll && !handlers.shouldPoll()) {
+        await new Promise((r) => setTimeout(r, 5000));
+        continue;
+      }
       const { token, channelId } = handlers.getCredentials();
       if (!token) {
         await new Promise((r) => setTimeout(r, 5000));

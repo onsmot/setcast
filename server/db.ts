@@ -3,6 +3,45 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AppSettings, PublishedRecord, PublishJob, TelegramTracklistTarget } from '../shared/types.ts';
 
+export interface SeenTracklistRow {
+  tracklistId: string;
+  url: string;
+  title: string;
+  isExclusive: number;
+  status: string;
+  attempts: number;
+  lastError: string | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+}
+
+export interface CloudMutationHooks {
+  onSaveSettings?: (key: 'app_settings' | 'autopoll_state', value: unknown) => void;
+  onSaveHistory?: (record: PublishedRecord) => void;
+  onDeleteHistory?: (tracklistId: string) => void;
+  onClearHistory?: () => void;
+  onSaveJob?: (job: PublishJob) => void;
+  onDeleteJob?: (jobId: string) => void;
+  onClearFinishedJobs?: (tracklistId?: string) => void;
+  onMarkSeen?: (params: {
+    tracklistId: string;
+    url: string;
+    title: string;
+    isExclusive?: boolean;
+    status: 'queued' | 'published' | 'failed';
+    lastError?: string;
+  }) => void;
+  onSaveTracked?: (release: TrackedRelease) => void;
+  onRemoveTracked?: (tracklistId: string) => void;
+}
+
+let cloudHooks: CloudMutationHooks | null = null;
+let suppressCloudHooks = false;
+
+export function registerCloudMutationHooks(hooks: CloudMutationHooks | null): void {
+  cloudHooks = hooks;
+}
+
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -129,6 +168,9 @@ export function saveDbSettings(settings: AppSettings): void {
   db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', ?)").run(
     JSON.stringify(settings),
   );
+  if (!suppressCloudHooks) {
+    cloudHooks?.onSaveSettings?.('app_settings', settings);
+  }
 }
 
 export interface AutoPollState {
@@ -154,6 +196,9 @@ export function saveDbAutoPollState(state: AutoPollState): void {
   db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('autopoll_state', ?)").run(
     JSON.stringify(state),
   );
+  if (!suppressCloudHooks) {
+    cloudHooks?.onSaveSettings?.('autopoll_state', state);
+  }
 }
 
 export function getDbBotCredentials(): {
@@ -266,6 +311,42 @@ export function saveDbYouTubeCookies(cookies: StoredYouTubeCookies | null): void
   );
 }
 
+export interface CloudSyncStoredConfig {
+  url: string;
+  secret: string;
+  lastSyncAt?: string;
+  lastError?: string;
+}
+
+export function getDbCloudConfig(): CloudSyncStoredConfig | null {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'cf_sync_config'").get() as
+    | { value: string }
+    | undefined;
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.value) as Partial<CloudSyncStoredConfig>;
+    if (!parsed.url || !parsed.secret) return null;
+    return {
+      url: String(parsed.url).trim(),
+      secret: String(parsed.secret).trim(),
+      lastSyncAt: typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : undefined,
+      lastError: typeof parsed.lastError === 'string' ? parsed.lastError : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveDbCloudConfig(config: CloudSyncStoredConfig | null): void {
+  if (!config || !config.url || !config.secret) {
+    db.prepare("DELETE FROM settings WHERE key = 'cf_sync_config'").run();
+    return;
+  }
+  db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('cf_sync_config', ?)").run(
+    JSON.stringify(config),
+  );
+}
+
 export function loadDbHistory(): PublishedRecord[] {
   const rows = db.prepare('SELECT data FROM history ORDER BY published_at DESC').all() as Array<{ data: string }>;
   const records: PublishedRecord[] = [];
@@ -318,15 +399,24 @@ export function saveDbHistoryRecord(record: PublishedRecord): void {
     JSON.stringify(record),
     record.publishedAt || new Date().toISOString(),
   );
+  if (!suppressCloudHooks) {
+    cloudHooks?.onSaveHistory?.(record);
+  }
 }
 
 export function deleteDbHistoryRecord(tracklistId: string): boolean {
   const res = db.prepare('DELETE FROM history WHERE tracklist_id = ?').run(tracklistId);
+  if (!suppressCloudHooks) {
+    cloudHooks?.onDeleteHistory?.(tracklistId);
+  }
   return res.changes > 0;
 }
 
 export function clearDbHistory(): void {
   db.prepare('DELETE FROM history').run();
+  if (!suppressCloudHooks) {
+    cloudHooks?.onClearHistory?.();
+  }
 }
 
 export function loadDbJobs(limit = 50): PublishJob[] {
@@ -359,14 +449,24 @@ export function saveDbJob(job: PublishJob): void {
       LIMIT -1 OFFSET 60
     )
   `).run();
+
+  if (!suppressCloudHooks) {
+    cloudHooks?.onSaveJob?.(job);
+  }
 }
 
 export function deleteDbJob(jobId: string): void {
   db.prepare('DELETE FROM jobs WHERE id = ?').run(jobId);
+  if (!suppressCloudHooks) {
+    cloudHooks?.onDeleteJob?.(jobId);
+  }
 }
 
 export function clearFinishedDbJobs(): void {
   db.prepare("DELETE FROM jobs WHERE status IN ('completed', 'failed')").run();
+  if (!suppressCloudHooks) {
+    cloudHooks?.onClearFinishedJobs?.();
+  }
 }
 
 export function clearFinishedDbJobsByTracklistId(tracklistId: string): void {
@@ -375,6 +475,9 @@ export function clearFinishedDbJobsByTracklistId(tracklistId: string): void {
     tracklistId,
     tracklistId,
   );
+  if (!suppressCloudHooks) {
+    cloudHooks?.onClearFinishedJobs?.(tracklistId);
+  }
 }
 
 export function isTracklistSeenOrHandled(tracklistId: string): boolean {
@@ -421,6 +524,10 @@ export function markTracklistSeen(params: {
     firstSeenAt,
     now,
   );
+
+  if (!suppressCloudHooks) {
+    cloudHooks?.onMarkSeen?.(params);
+  }
 }
 
 export interface TrackedRelease {
@@ -452,16 +559,180 @@ export function getDbTrackedReleases(): TrackedRelease[] {
 }
 
 export function saveDbTrackedRelease(release: TrackedRelease): void {
+  const payload = {
+    ...release,
+    createdAt: release.createdAt || new Date().toISOString(),
+  };
   db.prepare('INSERT OR REPLACE INTO tracked_releases (tracklist_id, data, updated_at) VALUES (?, ?, ?)').run(
     release.tracklistId,
-    JSON.stringify({
-      ...release,
-      createdAt: release.createdAt || new Date().toISOString(),
-    }),
+    JSON.stringify(payload),
     new Date().toISOString(),
   );
+  if (!suppressCloudHooks) {
+    cloudHooks?.onSaveTracked?.(payload);
+  }
 }
 
 export function removeDbTrackedRelease(tracklistId: string): void {
   db.prepare('DELETE FROM tracked_releases WHERE tracklist_id = ?').run(tracklistId);
+  if (!suppressCloudHooks) {
+    cloudHooks?.onRemoveTracked?.(tracklistId);
+  }
 }
+
+export function loadDbSeenTracklists(limit = 500): SeenTracklistRow[] {
+  const rows = db
+    .prepare(
+      'SELECT tracklist_id, url, title, is_exclusive, status, attempts, last_error, first_seen_at, last_seen_at FROM seen_tracklists ORDER BY last_seen_at DESC LIMIT ?',
+    )
+    .all(limit) as Array<{
+    tracklist_id: string;
+    url: string;
+    title: string;
+    is_exclusive: number;
+    status: string;
+    attempts: number;
+    last_error: string | null;
+    first_seen_at: string;
+    last_seen_at: string;
+  }>;
+  return rows.map((r) => ({
+    tracklistId: r.tracklist_id,
+    url: r.url,
+    title: r.title,
+    isExclusive: r.is_exclusive,
+    status: r.status,
+    attempts: r.attempts,
+    lastError: r.last_error,
+    firstSeenAt: r.first_seen_at,
+    lastSeenAt: r.last_seen_at,
+  }));
+}
+
+export function loadLocalSnapshotForCloudSync() {
+  return {
+    settings: getDbSettings(),
+    autoPollState: getDbAutoPollState(),
+    history: loadDbHistory(),
+    tracked: getDbTrackedReleases(),
+    seen: loadDbSeenTracklists(500),
+    jobs: loadDbJobs(60),
+  };
+}
+
+export function applyCloudBootstrapToLocalDb(data: {
+  settings?: Partial<AppSettings> | null;
+  autoPollState?: Partial<AutoPollState> | null;
+  history?: PublishedRecord[];
+  tracked?: TrackedRelease[];
+  seen?: Array<{
+    tracklist_id: string;
+    url: string;
+    title: string;
+    is_exclusive: number;
+    status: string;
+    attempts: number;
+    last_error: string | null;
+    first_seen_at: string;
+    last_seen_at: string;
+  }>;
+  jobs?: PublishJob[];
+}): void {
+  suppressCloudHooks = true;
+  try {
+    const runTx = db.transaction(() => {
+      if (data.settings && typeof data.settings === 'object') {
+        const merged: AppSettings = {
+          ...DEFAULT_SETTINGS,
+          ...data.settings,
+          autoPollEnabled: data.settings.autoPollEnabled ?? true,
+          splitLongSets: false,
+        };
+        db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', ?)").run(
+          JSON.stringify(merged),
+        );
+      }
+
+      if (data.autoPollState && typeof data.autoPollState === 'object') {
+        db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('autopoll_state', ?)").run(
+          JSON.stringify({
+            lastPollAt: data.autoPollState.lastPollAt || null,
+            lastPollResult: data.autoPollState.lastPollResult || null,
+          }),
+        );
+      }
+
+      if (Array.isArray(data.history)) {
+        db.prepare('DELETE FROM history').run();
+        const insHist = db.prepare(
+          'INSERT OR REPLACE INTO history (tracklist_id, data, published_at) VALUES (?, ?, ?)',
+        );
+        for (const rec of data.history) {
+          if (!rec || !rec.tracklistId) continue;
+          insHist.run(rec.tracklistId, JSON.stringify(rec), rec.publishedAt || new Date().toISOString());
+        }
+      }
+
+      if (Array.isArray(data.tracked)) {
+        db.prepare('DELETE FROM tracked_releases').run();
+        const insTr = db.prepare(
+          'INSERT OR REPLACE INTO tracked_releases (tracklist_id, data, updated_at) VALUES (?, ?, ?)',
+        );
+        for (const rel of data.tracked) {
+          if (!rel || !rel.tracklistId) continue;
+          insTr.run(rel.tracklistId, JSON.stringify(rel), rel.updatedAt || new Date().toISOString());
+        }
+      }
+
+      if (Array.isArray(data.seen)) {
+        db.prepare('DELETE FROM seen_tracklists').run();
+        const insSeen = db.prepare(
+          'INSERT OR REPLACE INTO seen_tracklists (tracklist_id, url, title, is_exclusive, status, attempts, last_error, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        );
+        for (const row of data.seen) {
+          if (!row || !row.tracklist_id) continue;
+          insSeen.run(
+            row.tracklist_id,
+            row.url || '',
+            row.title || row.tracklist_id,
+            row.is_exclusive ? 1 : 0,
+            row.status || 'published',
+            Number(row.attempts) || 1,
+            row.last_error || null,
+            row.first_seen_at || new Date().toISOString(),
+            row.last_seen_at || new Date().toISOString(),
+          );
+        }
+      }
+
+      if (Array.isArray(data.jobs)) {
+        const activeLocalStatuses = new Set(['queued', 'scraping', 'downloading', 'transcoding', 'uploading']);
+        const existingJobs = loadDbJobs(60);
+        const activeLocalIds = new Set(
+          existingJobs.filter((j) => activeLocalStatuses.has(j.status)).map((j) => j.id),
+        );
+        // Remove finished jobs that are not in remote D1, keep local active jobs until completed
+        db.prepare("DELETE FROM jobs WHERE status IN ('completed', 'failed')").run();
+        const insJob = db.prepare(
+          'INSERT OR REPLACE INTO jobs (id, tracklist_id, status, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+        );
+        for (const job of data.jobs) {
+          if (!job || !job.id) continue;
+          if (activeLocalIds.has(job.id) && activeLocalStatuses.has(job.status)) continue;
+          insJob.run(
+            job.id,
+            job.tracklistId || '',
+            job.status || 'completed',
+            JSON.stringify(job),
+            job.createdAt || new Date().toISOString(),
+            job.updatedAt || new Date().toISOString(),
+          );
+        }
+      }
+    });
+    runTx();
+  } finally {
+    suppressCloudHooks = false;
+  }
+}
+

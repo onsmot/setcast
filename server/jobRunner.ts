@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import type { AudioFormat, AudioPlatform, MediaSource, PublishJob, PublishMode, TracklistDetails } from '../shared/types.ts';
+import type {
+  AudioFormat,
+  AudioPlatform,
+  MediaSource,
+  PublishedRecord,
+  PublishJob,
+  PublishMode,
+  TracklistDetails,
+} from '../shared/types.ts';
+import { isCloudDbConfigured, resolveCloudForward } from './cloudDb.ts';
 import {
   downloadAndPrepareAudio,
   prepareArtworkFiles,
@@ -50,6 +59,34 @@ import {
 const activeQueue: string[] = [];
 let workerRunning = false;
 let trackedCheckRunning = false;
+
+export async function waitForActiveQueueIdle(): Promise<void> {
+  while (workerRunning || activeQueue.length > 0) {
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
+export function syncTrackedStateFromRecord(record: PublishedRecord): void {
+  const hasAudio = Boolean(record.fileSizeBytes > 0 || record.telegramAudioMessageId);
+  const hasTimecodes = hasTracklistTimecodes(record.tracks || []);
+  if (hasAudio && hasTimecodes) {
+    removeDbTrackedRelease(record.tracklistId);
+    return;
+  }
+  saveDbTrackedRelease({
+    tracklistId: record.tracklistId,
+    url: record.tracklistUrl,
+    title: record.title,
+    performer: record.performer,
+    artworkUrl: record.artworkUrl,
+    hasAudio,
+    hasTimecodes,
+    telegramMessageId: record.telegramAudioMessageId || record.telegramMessageId,
+    telegramAudioMessageId: record.telegramAudioMessageId,
+    telegramTracklistTarget: record.telegramTracklistTarget,
+    updatedAt: new Date().toISOString(),
+  });
+}
 
 function saveAndSyncJob(job: PublishJob): void {
   jobsMap.set(job.id, job);
@@ -253,6 +290,7 @@ async function processNextJob(): Promise<void> {
                   onSessionUpdated: updateMtprotoSession,
                 }
               : undefined,
+            resolveForward: isCloudDbConfigured() ? resolveCloudForward : undefined,
             onProgress: (text) => {
               updateJob(jobId, { status: 'uploading', progressText: text });
             },
@@ -591,7 +629,7 @@ export async function runTrackedReleasesCheckOnce(): Promise<void> {
             }
           }
 
-          if (tracklistHtml && nextRecord.telegramTracklistTarget) {
+          if (tracklistHtml && (nextRecord.telegramTracklistTarget || targetPlacement)) {
             const tgUpdate = await updatePublishedTelegramPost({
               token,
               channelId: nextRecord.telegramChannelId || channelId,
@@ -641,13 +679,17 @@ export async function runTrackedReleasesCheckOnce(): Promise<void> {
   }
 }
 
-export async function runAutoPollOnce(): Promise<{ scanned: number; enqueued: number }> {
+export async function runAutoPollOnce(options?: {
+  awaitTrackedCheck?: boolean;
+  maxEnqueue?: number;
+}): Promise<{ scanned: number; enqueued: number }> {
   const settings = getSettings();
   const { token, channelId } = getTelegramCredentials();
   if (!token || !channelId) {
     return { scanned: 0, enqueued: 0 };
   }
 
+  const maxEnqueue = Math.max(1, Math.min(20, options?.maxEnqueue ?? 10));
   const genresToCheck = settings.autoPublishGenres.length > 0 ? settings.autoPublishGenres : [''];
   let totalScanned = 0;
   let totalEnqueued = 0;
@@ -679,17 +721,20 @@ export async function runAutoPollOnce(): Promise<{ scanned: number; enqueued: nu
           isExclusive: Boolean(item.kicker),
         });
         totalEnqueued++;
-        // Rate limit: enqueue at most 10 new sets per poll cycle
-        if (totalEnqueued >= 10) break;
+        if (totalEnqueued >= maxEnqueue) break;
       }
-      if (totalEnqueued >= 10) break;
+      if (totalEnqueued >= maxEnqueue) break;
     } catch {
       // continue next genre
     }
   }
 
   // Background check for previously published releases missing audio or timecodes
-  void runTrackedReleasesCheckOnce();
+  if (options?.awaitTrackedCheck) {
+    await runTrackedReleasesCheckOnce();
+  } else {
+    void runTrackedReleasesCheckOnce();
+  }
 
   return { scanned: totalScanned, enqueued: totalEnqueued };
 }

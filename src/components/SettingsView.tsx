@@ -1,8 +1,9 @@
-import { CheckCircle2, Cloud, FileKey2, Globe, Play, Save, ShieldCheck, Trash2, Upload } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { CheckCircle2, Cloud, Database, FileKey2, Globe, Play, RefreshCw, Save, ShieldCheck, Trash2, Upload } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   AppSettings,
   AudioFormat,
+  CloudDbStatus,
   GenreOption,
   MtprotoConfigStatus,
   PublishMode,
@@ -18,6 +19,7 @@ interface SettingsViewProps {
   mtprotoConfig: MtprotoConfigStatus;
   proxyStatus: ScraperProxyStatus;
   youtubeCookiesStatus: YouTubeCookiesStatus;
+  cloudStatus: CloudDbStatus;
   autoPollStatus: {
     lastPollAt: string | null;
     lastPollResult: { scanned: number; enqueued: number } | null;
@@ -34,6 +36,9 @@ interface SettingsViewProps {
   onSaveProxy: (proxyUrl: string) => Promise<{ proxy: ScraperProxyStatus; testedCount: number }>;
   onSaveYouTubeCookies: (content: string) => Promise<YouTubeCookiesStatus>;
   onDeleteYouTubeCookies: () => Promise<YouTubeCookiesStatus>;
+  onConnectCloudDb: (payload: { url: string; secret?: string }) => Promise<CloudDbStatus>;
+  onSyncCloudDb: () => Promise<CloudDbStatus>;
+  onDisconnectCloudDb: () => Promise<CloudDbStatus>;
   onSaveSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onTriggerPollNow: () => Promise<{ scanned: number; enqueued: number }>;
 }
@@ -45,6 +50,7 @@ export function SettingsView({
   mtprotoConfig,
   proxyStatus,
   youtubeCookiesStatus,
+  cloudStatus,
   autoPollStatus,
   onSaveTelegram,
   onSaveMtproto,
@@ -52,6 +58,9 @@ export function SettingsView({
   onSaveProxy,
   onSaveYouTubeCookies,
   onDeleteYouTubeCookies,
+  onConnectCloudDb,
+  onSyncCloudDb,
+  onDisconnectCloudDb,
   onSaveSettings,
   onTriggerPollNow,
 }: SettingsViewProps) {
@@ -74,11 +83,27 @@ export function SettingsView({
   const [cookiesMessage, setCookiesMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const cookiesFileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const [cloudUrlInput, setCloudUrlInput] = useState(cloudStatus.url || '');
+  const [cloudSecretInput, setCloudSecretInput] = useState('');
+  const [cloudSaving, setCloudSaving] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudMessage, setCloudMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
   const [pollRunning, setPollRunning] = useState(false);
   const [pollFeedback, setPollFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    if (cloudStatus.url) {
+      setCloudUrlInput((prev) => prev || cloudStatus.url);
+    }
+  }, [cloudStatus.url]);
 
   const handleVerifyTelegram = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -276,6 +301,71 @@ export function SettingsView({
       });
     } finally {
       setCookiesSaving(false);
+    }
+  };
+
+  const handleConnectCloud = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCloudSaving(true);
+    setCloudMessage(null);
+    try {
+      const status = await onConnectCloudDb({
+        url: cloudUrlInput.trim(),
+        secret: cloudSecretInput.trim() || undefined,
+      });
+      setCloudSecretInput('');
+      setCloudMessage({
+        type: 'ok',
+        text: status.d1Ready
+          ? 'Cloudflare D1 подключена и синхронизирована. Все изменения в вебе и GitHub Actions теперь используют общую базу.'
+          : 'Worker доступен, но binding D1 (DB) ещё не привязан в Cloudflare Dashboard.',
+      });
+    } catch (err) {
+      setCloudMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Не удалось подключиться к Cloudflare Worker',
+      });
+    } finally {
+      setCloudSaving(false);
+    }
+  };
+
+  const handleSyncCloudNow = async () => {
+    setCloudSyncing(true);
+    setCloudMessage(null);
+    try {
+      await onSyncCloudDb();
+      setCloudMessage({
+        type: 'ok',
+        text: 'Данные успешно синхронизированы с Cloudflare D1.',
+      });
+    } catch (err) {
+      setCloudMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Не удалось синхронизироваться с Cloudflare D1',
+      });
+    } finally {
+      setCloudSyncing(false);
+    }
+  };
+
+  const handleDisconnectCloud = async () => {
+    setCloudSaving(true);
+    setCloudMessage(null);
+    try {
+      await onDisconnectCloudDb();
+      setCloudSecretInput('');
+      setCloudMessage({
+        type: 'ok',
+        text: 'Общая база Cloudflare D1 отключена (используется только локальная SQLite этого сервера).',
+      });
+    } catch (err) {
+      setCloudMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Не удалось отключить Cloudflare D1',
+      });
+    } finally {
+      setCloudSaving(false);
     }
   };
 
@@ -852,40 +942,149 @@ export function SettingsView({
         </div>
       </form>
 
-      {/* Section 5: Serverless Deployment Blueprint (Cloudflare Worker + GitHub Actions + MTProto) */}
-      <div className="bg-white dark:bg-[#121721] border border-slate-200 dark:border-white/10 rounded-xl p-6 space-y-4">
-        <div className="pb-4 border-b border-slate-200 dark:border-white/10">
-          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-            <Cloud className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-            Автономная работа 24/7: Cloudflare Worker + GitHub Actions + MTProto
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            В проекте уже подготовлены файлы для бесплатного запуска без собственного ПК и VPS: Cloudflare Worker принимает webhook и команды бота 24/7, а GitHub Actions скачивает аудио через yt-dlp/ffmpeg и заливает в Telegram через MTProto (до 2 ГБ).
+      {/* Section 5: Shared Cloudflare D1 Database & Serverless Worker */}
+      <form
+        onSubmit={(e) => void handleConnectCloud(e)}
+        className="bg-white dark:bg-[#121721] border border-slate-200 dark:border-white/10 rounded-xl p-6 space-y-5"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-200 dark:border-white/10">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Database className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+              Общая база Cloudflare D1 (Web + GitHub Actions)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Подключите ваш Cloudflare Worker с привязанной SQL-базой D1 (<code className="font-mono">DB</code>), чтобы веб-интерфейс и GitHub Actions использовали единые историю постов, очередь, настройки и статус недостающих треклистов/аудио.
+            </p>
+          </div>
+          {cloudStatus.configured && (
+            <span
+              className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${
+                cloudStatus.connected && cloudStatus.d1Ready !== false
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              {cloudStatus.connected
+                ? cloudStatus.d1Ready === false
+                  ? 'Worker подключён · нет D1 (DB)'
+                  : 'D1 синхронизирована'
+                : 'Настроено (проверка...)'}
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+              URL Cloudflare Worker
+            </label>
+            <input
+              type="url"
+              value={cloudUrlInput}
+              onChange={(e) => setCloudUrlInput(e.target.value)}
+              placeholder="https://setcast.your-subdomain.workers.dev"
+              className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-[#0B0E14] border border-slate-200 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-sky-500 font-mono"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Тот же URL, который задан в GitHub Secret <span className="font-mono">CF_STATE_URL</span>.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+              STATE_SECRET (Bearer-ключ базы)
+            </label>
+            <input
+              type="password"
+              value={cloudSecretInput}
+              onChange={(e) => setCloudSecretInput(e.target.value)}
+              placeholder={
+                cloudStatus.maskedSecret
+                  ? `Активен (${cloudStatus.maskedSecret}) — введите новый для замены`
+                  : 'Секрет STATE_SECRET из Cloudflare Worker'
+              }
+              className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-[#0B0E14] border border-slate-200 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-sky-500 font-mono"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              {cloudStatus.fromEnv
+                ? 'Параметры также переданы через CF_STATE_URL / CF_STATE_SECRET.'
+                : 'Сохраняется локально для автоматической двусторонней синхронизации.'}
+            </p>
+          </div>
+        </div>
+
+        {(cloudStatus.lastSyncAt || cloudStatus.lastError) && (
+          <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-3 font-mono tabular-nums">
+            {cloudStatus.lastSyncAt && (
+              <span>Последняя синхронизация: {new Date(cloudStatus.lastSyncAt).toLocaleString('ru-RU')}</span>
+            )}
+            {cloudStatus.lastError && !cloudMessage && (
+              <span className="text-amber-600 dark:text-amber-400 font-sans">
+                {cloudStatus.lastError}
+              </span>
+            )}
+          </div>
+        )}
+
+        {cloudMessage && (
+          <div
+            className={`text-xs px-3.5 py-2.5 rounded-lg border ${
+              cloudMessage.type === 'ok'
+                ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-300'
+                : 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-300'
+            }`}
+          >
+            {cloudMessage.text}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {cloudStatus.configured && (
+              <button
+                type="button"
+                disabled={cloudSyncing || cloudSaving}
+                onClick={() => void handleSyncCloudNow()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-100 dark:bg-[#0B0E14] hover:bg-slate-200 dark:hover:bg-white/5 border border-slate-200 dark:border-white/10 disabled:opacity-50 text-slate-800 dark:text-slate-200 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${cloudSyncing ? 'animate-spin' : ''}`} />
+                {cloudSyncing ? 'Синхронизация...' : 'Синхронизировать сейчас'}
+              </button>
+            )}
+            {cloudStatus.configured && !cloudStatus.fromEnv && (
+              <button
+                type="button"
+                disabled={cloudSaving || cloudSyncing}
+                onClick={() => void handleDisconnectCloud()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-100 dark:bg-[#0B0E14] hover:bg-red-50 dark:hover:bg-red-500/10 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Отключить D1
+              </button>
+            )}
+          </div>
+
+          <button
+            type="submit"
+            disabled={cloudSaving || cloudSyncing || !cloudUrlInput.trim()}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-white transition-colors whitespace-nowrap"
+          >
+            <Cloud className="w-3.5 h-3.5" />
+            {cloudSaving ? 'Подключение...' : 'Подключить и синхронизировать'}
+          </button>
+        </div>
+
+        <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-[#0B0E14] border border-slate-200 dark:border-white/10 text-xs text-slate-600 dark:text-slate-400 space-y-1">
+          <div className="font-medium text-slate-900 dark:text-slate-200">
+            Архитектура: Cloudflare Worker + D1 + GitHub Actions + MTProto
+          </div>
+          <p>
+            Когда D1 подключена, локальный polling Telegram в веб-приложении автоматически ставится на паузу (чтобы не конфликтовать с webhook Cloudflare), а история постов, треклисты, таймкоды, статус недостающих аудио/таймкодов и редактирование публикаций синхронизируются между вебом и воркером.
           </p>
         </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-slate-600 dark:text-slate-300">
-          <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-[#0B0E14] border border-slate-200 dark:border-white/10 space-y-1.5">
-            <div className="font-medium text-slate-900 dark:text-slate-100">1. Cloudflare Worker (Webhook + Cron)</div>
-            <p className="text-slate-500 dark:text-slate-400">
-              Файлы <code className="font-mono">cloudflare/worker.ts</code> и <code className="font-mono">cloudflare/wrangler.toml</code>. Хранит список уже опубликованных ID в Workers KV и запускает GitHub Actions по webhook или расписанию.
-            </p>
-            <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              Секреты Worker: TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNEL_ID, GITHUB_TOKEN, GITHUB_REPO, STATE_SECRET
-            </p>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-[#0B0E14] border border-slate-200 dark:border-white/10 space-y-1.5">
-            <div className="font-medium text-slate-900 dark:text-slate-100">2. GitHub Actions Runner (yt-dlp + ffmpeg + MTProto)</div>
-            <p className="text-slate-500 dark:text-slate-400">
-              Файлы <code className="font-mono">.github/workflows/setcast-worker.yml</code> и <code className="font-mono">scripts/gh-worker.ts</code>. Качает сеты, кодирует до 320 kbps и отправляет файлы &gt;50 МБ через MTProto.
-            </p>
-            <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              Секреты Repo: TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNEL_ID, TELEGRAM_API_ID, TELEGRAM_API_HASH, CF_STATE_URL, CF_STATE_SECRET
-            </p>
-          </div>
-        </div>
-      </div>
+      </form>
     </div>
   );
 }

@@ -183,3 +183,13 @@ export interface TracklistScrollCursor {
   hasMore: boolean;
 }
 
+export interface CloudDbStatus {
+  configured: boolean;
+  fromEnv: boolean;
+  url: string;
+  maskedSecret: string;
+  connected?: boolean;
+  d1Ready?: boolean;
+  lastSyncAt?: string;
+  lastError?: string;
+}

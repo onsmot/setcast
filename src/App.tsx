@@ -17,6 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
   AudioFormat,
+  CloudDbStatus,
   GenreOption,
   MtprotoConfigStatus,
   PublishedRecord,
@@ -32,12 +33,15 @@ import type {
 import {
   clearFinishedJobsApi,
   clearHistoryApi,
+  connectCloudDb,
   createJob,
   deleteHistoryRecord,
   deleteJob,
   deleteMtprotoConfig,
   deleteYouTubeCookies,
+  disconnectCloudDbApi,
   extractTracklistToAudioCaption,
+  fetchCloudDbConfig,
   fetchGenres,
   fetchHistory,
   fetchJobs,
@@ -55,6 +59,7 @@ import {
   saveScraperProxy,
   saveSettings,
   saveYouTubeCookies,
+  syncCloudDbNow,
   triggerAutoPollNow,
 } from './api.ts';
 import { ArtworkImage } from './components/ArtworkImage.tsx';
@@ -166,6 +171,12 @@ export default function App() {
     configured: false,
     lineCount: 0,
   });
+  const [cloudConfig, setCloudConfig] = useState<CloudDbStatus>({
+    configured: false,
+    fromEnv: false,
+    url: '',
+    maskedSecret: '',
+  });
   const [editingPost, setEditingPost] = useState<{
     record: PublishedRecord;
     details?: TracklistDetails | null;
@@ -211,7 +222,7 @@ export default function App() {
 
   const refreshSidebarData = useCallback(async () => {
     try {
-      const [jobsRes, histRes, setRes, tgRes, mtRes, proxyRes, ytCookiesRes] = await Promise.all([
+      const [jobsRes, histRes, setRes, tgRes, mtRes, proxyRes, ytCookiesRes, cloudRes] = await Promise.all([
         fetchJobs(),
         fetchHistory(),
         fetchSettings(),
@@ -219,6 +230,7 @@ export default function App() {
         fetchMtprotoConfig(),
         fetchScraperProxy(),
         fetchYouTubeCookies(),
+        fetchCloudDbConfig(),
       ]);
       setJobs(jobsRes.jobs);
       setHistory(histRes.history);
@@ -229,6 +241,7 @@ export default function App() {
       setMtprotoConfig(mtRes.mtproto);
       setProxyStatus(proxyRes.proxy);
       setYoutubeCookiesStatus(ytCookiesRes.cookies);
+      setCloudConfig(cloudRes.cloud);
     } catch {
       // ignore initial background failure
     }
@@ -1199,6 +1212,7 @@ export default function App() {
               mtprotoConfig={mtprotoConfig}
               proxyStatus={proxyStatus}
               youtubeCookiesStatus={youtubeCookiesStatus}
+              cloudStatus={cloudConfig}
               autoPollStatus={autoPollStatus}
               onSaveTelegram={async (payload) => {
                 const res = await saveAndVerifyTelegramConfig(payload);
@@ -1228,6 +1242,31 @@ export default function App() {
                 const res = await deleteYouTubeCookies();
                 setYoutubeCookiesStatus(res.cookies);
                 return res.cookies;
+              }}
+              onConnectCloudDb={async (payload) => {
+                const res = await connectCloudDb(payload);
+                setCloudConfig(res.cloud);
+                setHistory(res.history);
+                setHistoryLoaded(true);
+                setSettings(res.settings);
+                setJobs(res.jobs);
+                setAutoPollStatus(res.autoPollStatus);
+                return res.cloud;
+              }}
+              onSyncCloudDb={async () => {
+                const res = await syncCloudDbNow();
+                setCloudConfig(res.cloud);
+                setHistory(res.history);
+                setHistoryLoaded(true);
+                setSettings(res.settings);
+                setJobs(res.jobs);
+                setAutoPollStatus(res.autoPollStatus);
+                return res.cloud;
+              }}
+              onDisconnectCloudDb={async () => {
+                const res = await disconnectCloudDbApi();
+                setCloudConfig(res.cloud);
+                return res.cloud;
               }}
               onSaveSettings={async (patch) => {
                 const res = await saveSettings(patch);
