@@ -13,4 +13,4 @@ GITHUB_WORKFLOW_FILE = "setcast-worker.yml"
 # and paste the generated id below before running: npx wrangler deploy
 [[kv_namespaces]]
 binding = "SETCAST_KV"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "a7c89ce476284d6d863d7c610c5fcb0d"
