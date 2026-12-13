@@ -21,6 +21,7 @@ import type {
   GenreOption,
   GitHubConfigStatus,
   GitHubWorkflowRun,
+  MixcloudCookiesStatus,
   PublishedRecord,
   PublishJob,
   PublishMode,
@@ -38,6 +39,7 @@ import {
   createJob,
   deleteHistoryRecord,
   deleteJob,
+  deleteMixcloudCookies,
   deleteYouTubeCookies,
   disconnectCloudDbApi,
   extractTracklistToAudioCaption,
@@ -46,6 +48,7 @@ import {
   fetchGitHubWorkflowRuns,
   fetchHistory,
   fetchJobs,
+  fetchMixcloudCookies,
   fetchScraperProxy,
   fetchSettings,
   fetchTelegramConfig,
@@ -57,6 +60,7 @@ import {
   loadMoreTracklistsApi,
   saveAndVerifyTelegramConfig,
   saveGitHubConfig,
+  saveMixcloudCookies,
   saveScraperProxy,
   saveSettings,
   saveYouTubeCookies,
@@ -165,6 +169,10 @@ export default function App() {
     configured: false,
     lineCount: 0,
   });
+  const [mixcloudCookiesStatus, setMixcloudCookiesStatus] = useState<MixcloudCookiesStatus>({
+    configured: false,
+    lineCount: 0,
+  });
   const [cloudConfig, setCloudConfig] = useState<CloudDbStatus>({
     configured: false,
     fromEnv: false,
@@ -218,7 +226,7 @@ export default function App() {
 
   const refreshSidebarData = useCallback(async () => {
     setGithubConfig(getGitHubConfigStatus());
-    const [jobsRes, histRes, setRes, tgRes, proxyRes, ytCookiesRes, cloudRes, ghRunsRes] =
+    const [jobsRes, histRes, setRes, tgRes, proxyRes, ytCookiesRes, mcCookiesRes, cloudRes, ghRunsRes] =
       await Promise.allSettled([
         fetchJobs(),
         fetchHistory(),
@@ -226,6 +234,7 @@ export default function App() {
         fetchTelegramConfig(),
         fetchScraperProxy(),
         fetchYouTubeCookies(),
+        fetchMixcloudCookies(),
         fetchCloudDbConfig(),
         fetchGitHubWorkflowRuns(),
       ]);
@@ -242,6 +251,7 @@ export default function App() {
     if (tgRes.status === 'fulfilled') setTelegramConfig(tgRes.value.config);
     if (proxyRes.status === 'fulfilled') setProxyStatus(proxyRes.value.proxy);
     if (ytCookiesRes.status === 'fulfilled') setYoutubeCookiesStatus(ytCookiesRes.value.cookies);
+    if (mcCookiesRes.status === 'fulfilled') setMixcloudCookiesStatus(mcCookiesRes.value.cookies);
     if (cloudRes.status === 'fulfilled') setCloudConfig(cloudRes.value.cloud);
     if (ghRunsRes.status === 'fulfilled') setGithubRuns(ghRunsRes.value.runs);
   }, []);
@@ -1246,6 +1256,7 @@ export default function App() {
               telegramConfig={telegramConfig}
               proxyStatus={proxyStatus}
               youtubeCookiesStatus={youtubeCookiesStatus}
+              mixcloudCookiesStatus={mixcloudCookiesStatus}
               cloudStatus={cloudConfig}
               githubConfig={githubConfig}
               autoPollStatus={autoPollStatus}
@@ -1274,6 +1285,16 @@ export default function App() {
                 setYoutubeCookiesStatus(res.cookies);
                 return res.cookies;
               }}
+              onSaveMixcloudCookies={async (content) => {
+                const res = await saveMixcloudCookies(content);
+                setMixcloudCookiesStatus(res.cookies);
+                return res.cookies;
+              }}
+              onDeleteMixcloudCookies={async () => {
+                const res = await deleteMixcloudCookies();
+                setMixcloudCookiesStatus(res.cookies);
+                return res.cookies;
+              }}
               onConnectCloudDb={async (payload) => {
                 const res = await connectCloudDb(payload);
                 setCloudConfig(res.cloud);
@@ -1284,6 +1305,9 @@ export default function App() {
                 setAutoPollStatus(res.autoPollStatus);
                 if (res.youtubeCookies) {
                   setYoutubeCookiesStatus(res.youtubeCookies);
+                }
+                if (res.mixcloudCookies) {
+                  setMixcloudCookiesStatus(res.mixcloudCookies);
                 }
                 if (res.telegramConfig) {
                   setTelegramConfig(res.telegramConfig);
@@ -1306,6 +1330,9 @@ export default function App() {
                 setAutoPollStatus(res.autoPollStatus);
                 if (res.youtubeCookies) {
                   setYoutubeCookiesStatus(res.youtubeCookies);
+                }
+                if (res.mixcloudCookies) {
+                  setMixcloudCookiesStatus(res.mixcloudCookies);
                 }
                 if (res.telegramConfig) {
                   setTelegramConfig(res.telegramConfig);

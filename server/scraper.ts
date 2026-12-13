@@ -1172,7 +1172,7 @@ function extractMediaSources($: cheerio.CheerioAPI, rawHtml: string): MediaSourc
         const feed = parsed.searchParams.get('feed');
         if (feed) {
           const mixUrl = feed.startsWith('http') ? feed : `https://www.mixcloud.com${feed}`;
-          addSource('mixcloud', mixUrl, 'Mixcloud', false);
+          addSource('mixcloud', mixUrl, 'Mixcloud', true);
         }
       } catch {
         // ignore
@@ -1224,7 +1224,7 @@ function extractMediaSources($: cheerio.CheerioAPI, rawHtml: string): MediaSourc
     } else if (href.includes('hearthis.at/')) {
       addSource('hearthis', href, 'HearThis.at', true);
     } else if (href.includes('mixcloud.com/')) {
-      addSource('mixcloud', href, 'Mixcloud', false);
+      addSource('mixcloud', href, 'Mixcloud', true);
     } else if (href.includes('podcasts.apple.com/')) {
       addSource('apple', href, 'Apple Podcasts', true);
     } else if (/\.(mp3|m4a)(\?|$)/i.test(href)) {

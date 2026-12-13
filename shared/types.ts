@@ -175,6 +175,12 @@ export interface YouTubeCookiesStatus {
   updatedAt?: string;
 }
 
+export interface MixcloudCookiesStatus {
+  configured: boolean;
+  lineCount: number;
+  updatedAt?: string;
+}
+
 export interface TracklistScrollCursor {
   type: 'frontpage' | 'genre';
   idScrollObject?: string;

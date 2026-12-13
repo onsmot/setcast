@@ -910,40 +910,16 @@ export async function publishToTelegram(params: {
               messageIds: sentIds,
               replyToMessageId: forwarded.discussionMessageId,
             };
-          } catch {
+          } catch (commentErr) {
+            console.warn(
+              `[telegram] Не удалось отправить комментарий-ответ в обсуждения (${forwarded.discussionChatId}): ${commentErr instanceof Error ? commentErr.message : String(commentErr)}`,
+            );
             commented = false;
           }
         } else {
           console.warn(
-            `[telegram] Авто-форвард поста ${commentAnchorId} в группу обсуждений (${linkedChatId}) не получен — проверяю прямую отправку. Убедитесь, что бот добавлен администратором в группу обсуждений канала и webhook настроен.`,
+            `[telegram] Авто-форвард поста ${commentAnchorId} в группу обсуждений (${linkedChatId}) не получен — пропускаю отправку без reply_to_message_id (убедитесь, что бот администратор в группе обсуждений канала), переношу треклист в подпись к аудио.`,
           );
-        }
-
-        // If waiter timed out but linkedChatId is present, post directly to the discussion group
-        if (!commented) {
-          try {
-            const sentIds: number[] = [];
-            for (const chunk of splitTelegramChunks(tracklistHtml)) {
-              const sent = await telegramRequest<{ message_id: number }>(params.token, 'sendMessage', {
-                chat_id: linkedChatId,
-                text: chunk,
-                parse_mode: 'HTML',
-                disable_web_page_preview: true,
-              });
-              sentIds.push(sent.message_id);
-            }
-            commented = true;
-            tracklistTarget = {
-              chatId: linkedChatId,
-              placement: 'messages',
-              messageIds: sentIds,
-            };
-          } catch (groupErr) {
-            console.warn(
-              `[telegram] Не удалось отправить треклист в группу обсуждений (${linkedChatId}): ${groupErr instanceof Error ? groupErr.message : String(groupErr)}`,
-            );
-            commented = false;
-          }
         }
       }
 
@@ -1097,27 +1073,33 @@ export async function publishToTelegram(params: {
     }
 
     if (linkedChatId && tracklistHtml && primaryMessageId) {
-      const forwarded = await waitForForward(primaryMessageId, 10000);
-      try {
-        const sentIds: number[] = [];
-        for (const chunk of splitTelegramChunks(tracklistHtml)) {
-          const sent = await telegramRequest<{ message_id: number }>(params.token, 'sendMessage', {
-            chat_id: forwarded ? forwarded.discussionChatId : linkedChatId,
-            text: chunk,
-            parse_mode: 'HTML',
-            ...(forwarded ? { reply_to_message_id: forwarded.discussionMessageId } : {}),
-            disable_web_page_preview: true,
-          });
-          sentIds.push(sent.message_id);
+      const forwarded = await waitForForward(primaryMessageId, 15000);
+      if (forwarded) {
+        try {
+          const sentIds: number[] = [];
+          for (const chunk of splitTelegramChunks(tracklistHtml)) {
+            const sent = await telegramRequest<{ message_id: number }>(params.token, 'sendMessage', {
+              chat_id: forwarded.discussionChatId,
+              text: chunk,
+              parse_mode: 'HTML',
+              reply_to_message_id: forwarded.discussionMessageId,
+              disable_web_page_preview: true,
+            });
+            sentIds.push(sent.message_id);
+          }
+          tracklistTarget = {
+            chatId: String(forwarded.discussionChatId),
+            placement: 'messages',
+            messageIds: sentIds,
+            replyToMessageId: forwarded.discussionMessageId,
+          };
+        } catch {
+          // ignore comment failure
         }
-        tracklistTarget = {
-          chatId: String(forwarded ? forwarded.discussionChatId : linkedChatId),
-          placement: 'messages',
-          messageIds: sentIds,
-          replyToMessageId: forwarded?.discussionMessageId,
-        };
-      } catch {
-        // ignore comment failure
+      } else {
+        console.warn(
+          `[telegram] Авто-форвард текстового поста ${primaryMessageId} не получен — не отправляю непривязанный треклист в группу обсуждений.`,
+        );
       }
     }
   }

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { AudioFormat, AudioPlatform, MediaSource } from '../shared/types.ts';
 import { getScraperProxyUrl } from './proxyState.ts';
-import { getYouTubeCookiesPath } from './store.ts';
+import { getMixcloudCookiesPath, getYouTubeCookiesPath } from './store.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -874,9 +874,12 @@ export async function downloadAndPrepareAudio(params: {
           source.platform === 'youtube' ||
           ytDlpTargetUrl.includes('youtube.com') ||
           ytDlpTargetUrl.includes('youtu.be');
+        const isMixcloudSource =
+          source.platform === 'mixcloud' || ytDlpTargetUrl.includes('mixcloud.com');
         const ytCookiesPath = isYouTubeSource ? getYouTubeCookiesPath() : undefined;
+        const mixcloudCookiesPath = isMixcloudSource ? getMixcloudCookiesPath() : undefined;
         const cookieInspection = ytCookiesPath ? inspectYouTubeCookiesFile(ytCookiesPath) : null;
-        const proxyUrl = isYouTubeSource ? getScraperProxyUrl() : '';
+        const proxyUrl = isYouTubeSource || isMixcloudSource ? getScraperProxyUrl() : '';
 
         if (isYouTubeSource) {
           console.log(
@@ -886,13 +889,19 @@ export async function downloadAndPrepareAudio(params: {
                 : 'none'
             } proxy=${proxyUrl ? 'configured' : 'none'}`,
           );
+        } else if (isMixcloudSource) {
+          console.log(
+            `[audioPipeline] Mixcloud download target=${ytDlpTargetUrl} cookies=${
+              mixcloudCookiesPath ? 'D1 active' : 'none'
+            } proxy=${proxyUrl ? 'configured' : 'none'}`,
+          );
         } else {
           console.log(`[audioPipeline] Running yt-dlp for ${source.platform} (${ytDlpTargetUrl})`);
         }
 
         interface YtDlpStrategy {
           label: string;
-          useCookies: boolean;
+          cookiesSourcePath?: string;
           playerClients?: string;
           useProxy: boolean;
         }
@@ -900,19 +909,19 @@ export async function downloadAndPrepareAudio(params: {
         const strategies: YtDlpStrategy[] = isYouTubeSource
           ? [
               {
-                label: ytCookiesPath ? 'cookies+tv,web_safari,mweb,web' : 'default',
-                useCookies: Boolean(ytCookiesPath),
-                playerClients: ytCookiesPath ? 'tv,web_safari,mweb,web' : undefined,
+                label: ytCookiesPath ? 'cookies+mweb,web_safari,web,tv' : 'mweb,web_safari,web,tv',
+                cookiesSourcePath: ytCookiesPath,
+                playerClients: 'mweb,web_safari,web,tv',
                 useProxy: false,
               },
               ...(proxyUrl
                 ? [
                     {
                       label: ytCookiesPath
-                        ? 'proxy+cookies+tv,web_safari,mweb,web'
-                        : 'proxy+default',
-                      useCookies: Boolean(ytCookiesPath),
-                      playerClients: ytCookiesPath ? 'tv,web_safari,mweb,web' : undefined,
+                        ? 'proxy+cookies+mweb,web_safari,web,tv'
+                        : 'proxy+mweb,web_safari,web,tv',
+                      cookiesSourcePath: ytCookiesPath,
+                      playerClients: 'mweb,web_safari,web,tv',
                       useProxy: true,
                     },
                   ]
@@ -921,28 +930,48 @@ export async function downloadAndPrepareAudio(params: {
                 label: proxyUrl
                   ? 'proxy+mweb,web_safari,android_vr,tv_simply(no-cookies)'
                   : 'mweb,web_safari,android_vr,tv_simply(no-cookies)',
-                useCookies: false,
+                cookiesSourcePath: undefined,
                 playerClients: 'mweb,web_safari,android_vr,tv_simply',
                 useProxy: Boolean(proxyUrl),
               },
             ]
-          : [{ label: source.platform, useCookies: false, useProxy: false }];
+          : isMixcloudSource
+            ? [
+                {
+                  label: mixcloudCookiesPath ? 'mixcloud+cookies' : 'mixcloud',
+                  cookiesSourcePath: mixcloudCookiesPath,
+                  useProxy: false,
+                },
+                ...(proxyUrl
+                  ? [
+                      {
+                        label: mixcloudCookiesPath ? 'proxy+mixcloud+cookies' : 'proxy+mixcloud',
+                        cookiesSourcePath: mixcloudCookiesPath,
+                        useProxy: true,
+                      },
+                    ]
+                  : []),
+              ]
+            : [{ label: source.platform, cookiesSourcePath: undefined, useProxy: false }];
 
         const hasPluginsDir = fs.existsSync(YT_DLP_PLUGINS_DIR);
 
         for (let stratIdx = 0; stratIdx < strategies.length; stratIdx++) {
           const strat = strategies[stratIdx];
           let isolatedCookiesPath: string | undefined;
-          if (strat.useCookies && ytCookiesPath && fs.existsSync(ytCookiesPath)) {
-            isolatedCookiesPath = resolveSafeDownloadPath(`${safeId}_yt_cookies_${stratIdx}.txt`);
-            fs.copyFileSync(ytCookiesPath, isolatedCookiesPath);
+          if (strat.cookiesSourcePath && fs.existsSync(strat.cookiesSourcePath)) {
+            const cookieTag = isMixcloudSource ? 'mc' : 'yt';
+            isolatedCookiesPath = resolveSafeDownloadPath(
+              `${safeId}_${cookieTag}_cookies_${stratIdx}.txt`,
+            );
+            fs.copyFileSync(strat.cookiesSourcePath, isolatedCookiesPath);
           }
 
           try {
             let lastPctReport = 0;
             if (stratIdx > 0) {
-              console.log(`[audioPipeline] Retrying YouTube with strategy: ${strat.label}`);
-              params.onStage?.('downloading', `Повтор YouTube (${strat.label})...`);
+              console.log(`[audioPipeline] Retrying ${source.platform} with strategy: ${strat.label}`);
+              params.onStage?.('downloading', `Повтор ${source.label} (${strat.label})...`);
             }
 
             const ytDlpArgs = [
@@ -952,6 +981,7 @@ export async function downloadAndPrepareAudio(params: {
               'node',
               ...(hasPluginsDir ? ['--plugin-dirs', YT_DLP_PLUGINS_DIR] : []),
               ...(isYouTubeSource ? ['--remote-components', 'ejs:github'] : []),
+              ...(isMixcloudSource ? ['--user-agent', BROWSER_USER_AGENT] : []),
               ...(strat.playerClients
                 ? ['--extractor-args', `youtube:player_client=${strat.playerClients}`]
                 : []),
@@ -1004,11 +1034,14 @@ export async function downloadAndPrepareAudio(params: {
             }
           } catch (stratErr) {
             lastErr = stratErr instanceof Error ? stratErr.message : String(stratErr);
-            const isBotOrRateError =
+            const lowerErr = lastErr.toLowerCase();
+            const isRetryableError =
               lastErr.includes('Sign in to confirm') ||
               lastErr.includes('HTTP Error 403') ||
-              lastErr.includes('LOGIN_REQUIRED');
-            if (!isBotOrRateError) {
+              lastErr.includes('LOGIN_REQUIRED') ||
+              lowerErr.includes('geo-restricted') ||
+              lowerErr.includes('country');
+            if (!isRetryableError) {
               throw stratErr;
             }
           } finally {
@@ -1077,6 +1110,21 @@ export async function downloadAndPrepareAudio(params: {
           ? `YouTube отклонил сессию с IP GitHub Actions даже с авторизованными cookies (${inspection.totalRows} строк) и прокси. Экспортируйте cookies заново в окне Инкогнито (youtube.com/robots.txt) и сразу закройте вкладку, либо проверьте прокси TRACKLISTS_PROXY_URL.`
           : `YouTube отклонил сессию с IP GitHub Actions (Azure), несмотря на загруженные cookies (${inspection.totalRows} строк). Возможны 2 причины: 1) сессия Google была ротирована в открытом браузере (нужен экспорт в Инкогнито через youtube.com/robots.txt с немедленным закрытием окна); 2) IP дата-центра GitHub Actions заблокирован YouTube без резидентского прокси TRACKLISTS_PROXY_URL.`;
       }
+    } else if (
+      lastErr.toLowerCase().includes('mixcloud') &&
+      (lastErr.includes('403') ||
+        lastErr.toLowerCase().includes('geo-restricted') ||
+        lastErr.toLowerCase().includes('exclusive') ||
+        lastErr.toLowerCase().includes('select') ||
+        lastErr.toLowerCase().includes('country'))
+    ) {
+      const hasMcCookies = Boolean(getMixcloudCookiesPath());
+      console.warn(
+        `[audioPipeline] Mixcloud blocked Azure datacenter IP, region-restricted, or requires Select cookies (cookies=${hasMcCookies ? 'D1 active' : 'none'}): ${lastErr}`,
+      );
+      cleanErr = hasMcCookies
+        ? 'Mixcloud blocked Azure datacenter IP or region-restricted (HTTP 403/Geo-restricted даже с mixcloud_cookies; проверьте подписку Mixcloud Select или TRACKLISTS_PROXY_URL).'
+        : 'Mixcloud blocked Azure datacenter IP or requires Mixcloud cookies (HTTP 403/Geo-restricted). Загрузите mixcloud_cookies во вкладке «Настройки бота» или добавьте TRACKLISTS_PROXY_URL.';
     } else if (lastErr.includes('Premieres in')) {
       const match = lastErr.match(/Premieres in ([^\n]+)/i);
       const timeStr = match ? match[1] : '';

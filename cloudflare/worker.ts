@@ -1306,7 +1306,7 @@ export default {
         const [settingsRows, historyRows, trackedRows, seenRows, jobRows] = await Promise.all([
           db
             .prepare(
-              "SELECT key, value FROM settings WHERE key IN ('app_settings', 'autopoll_state', 'youtube_cookies', 'telegram_meta')",
+              "SELECT key, value FROM settings WHERE key IN ('app_settings', 'autopoll_state', 'youtube_cookies', 'mixcloud_cookies', 'telegram_meta')",
             )
             .all<{ key: string; value: string }>(),
           db.prepare('SELECT data FROM history ORDER BY published_at DESC').all<{ data: string }>(),
@@ -1332,11 +1332,13 @@ export default {
         let settings: unknown = null;
         let autoPollState: unknown = null;
         let youtubeCookies: unknown = null;
+        let mixcloudCookies: unknown = null;
         let telegramMeta: unknown = null;
         for (const row of settingsRows.results) {
           if (row.key === 'app_settings') settings = parseJsonSafe(row.value, null);
           if (row.key === 'autopoll_state') autoPollState = parseJsonSafe(row.value, null);
           if (row.key === 'youtube_cookies') youtubeCookies = parseJsonSafe(row.value, null);
+          if (row.key === 'mixcloud_cookies') mixcloudCookies = parseJsonSafe(row.value, null);
           if (row.key === 'telegram_meta') telegramMeta = parseJsonSafe(row.value, null);
         }
 
@@ -1354,6 +1356,7 @@ export default {
           settings,
           autoPollState,
           youtubeCookies,
+          mixcloudCookies,
           telegramMeta,
           history,
           tracked,
@@ -1369,12 +1372,13 @@ export default {
           body.key !== 'app_settings' &&
           body.key !== 'autopoll_state' &&
           body.key !== 'youtube_cookies' &&
+          body.key !== 'mixcloud_cookies' &&
           body.key !== 'telegram_meta'
         ) {
           return jsonResponse({ error: 'Invalid settings key' }, 400);
         }
-        if (body.key === 'youtube_cookies' && body.value == null) {
-          await db.prepare("DELETE FROM settings WHERE key = 'youtube_cookies'").run();
+        if ((body.key === 'youtube_cookies' || body.key === 'mixcloud_cookies') && body.value == null) {
+          await db.prepare('DELETE FROM settings WHERE key = ?').bind(body.key).run();
           return jsonResponse({ ok: true });
         }
         await db
@@ -1564,10 +1568,12 @@ export default {
           settings?: unknown;
           autoPollState?: unknown;
           youtubeCookies?: unknown;
+          mixcloudCookies?: unknown;
           history?: Array<{ tracklistId?: string; publishedAt?: string }>;
           tracked?: Array<{ tracklistId?: string; updatedAt?: string }>;
           seen?: Array<{
-            tracklistId: string;
+            tracklist_id?: string;
+            tracklistId?: string;
             url: string;
             title: string;
             isExclusive?: number;
@@ -1606,6 +1612,13 @@ export default {
             db
               .prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('youtube_cookies', ?)")
               .bind(JSON.stringify(body.youtubeCookies)),
+          );
+        }
+        if (body.mixcloudCookies) {
+          stmts.push(
+            db
+              .prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('mixcloud_cookies', ?)")
+              .bind(JSON.stringify(body.mixcloudCookies)),
           );
         }
         for (const rec of body.history || []) {

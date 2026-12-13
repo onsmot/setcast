@@ -414,10 +414,15 @@ export async function ensureCloudTelegramWebhook(botToken: string): Promise<void
     if (infoRes.ok) {
       const infoJson = (await infoRes.json()) as {
         ok?: boolean;
-        result?: { url?: string };
+        result?: { url?: string; last_error_message?: string };
       };
-      if (infoJson.ok && infoJson.result?.url === expectedUrl) {
+      if (infoJson.ok && infoJson.result?.url === expectedUrl && !infoJson.result?.last_error_message) {
         return;
+      }
+      if (infoJson.result?.last_error_message) {
+        console.warn(
+          `[cloudDb] Telegram webhook reported error (${infoJson.result.last_error_message}), re-registering /setup-webhook...`,
+        );
       }
     }
 
@@ -437,7 +442,7 @@ export async function resolveCloudForward(
   const creds = getActiveCloudCredentials();
   if (!creds.url || !creds.secret) return null;
 
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + 25_000;
   while (Date.now() < deadline) {
     try {
       const res = await cloudFetch(
@@ -453,6 +458,9 @@ export async function resolveCloudForward(
           discussionMessageId?: number;
         };
         if (data.found && data.discussionChatId && data.discussionMessageId) {
+          console.log(
+            `[cloudDb] Resolved discussion forward for channel ${channelId} msg ${channelMsgId} -> chat ${data.discussionChatId} msg ${data.discussionMessageId}`,
+          );
           return {
             discussionChatId: data.discussionChatId,
             discussionMessageId: data.discussionMessageId,
@@ -464,6 +472,9 @@ export async function resolveCloudForward(
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
+  console.warn(
+    `[cloudDb] Timed out waiting for Telegram auto-forward (channel=${channelId}, msg=${channelMsgId}). Verify bot is admin in discussion group & webhook is active.`,
+  );
   return null;
 }
 

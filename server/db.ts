@@ -16,7 +16,7 @@ export interface SeenTracklistRow {
 }
 
 export interface CloudMutationHooks {
-  onSaveSettings?: (key: 'app_settings' | 'autopoll_state' | 'youtube_cookies', value: unknown) => void;
+  onSaveSettings?: (key: 'app_settings' | 'autopoll_state' | 'youtube_cookies' | 'mixcloud_cookies', value: unknown) => void;
   onSaveHistory?: (record: PublishedRecord) => void;
   onDeleteHistory?: (tracklistId: string) => void;
   onClearHistory?: () => void;
@@ -314,6 +314,40 @@ export function saveDbYouTubeCookies(cookies: StoredYouTubeCookies | null): void
   );
   if (!suppressCloudHooks) {
     cloudHooks?.onSaveSettings?.('youtube_cookies', cookies);
+  }
+}
+
+export function getDbMixcloudCookies(): StoredYouTubeCookies | null {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'mixcloud_cookies'").get() as
+    | { value: string }
+    | undefined;
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.value) as Partial<StoredYouTubeCookies>;
+    if (!parsed.content) return null;
+    return {
+      content: parsed.content,
+      lineCount: Number(parsed.lineCount) || 0,
+      updatedAt: parsed.updatedAt || '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveDbMixcloudCookies(cookies: StoredYouTubeCookies | null): void {
+  if (!cookies || !cookies.content) {
+    db.prepare("DELETE FROM settings WHERE key = 'mixcloud_cookies'").run();
+    if (!suppressCloudHooks) {
+      cloudHooks?.onSaveSettings?.('mixcloud_cookies', null);
+    }
+    return;
+  }
+  db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('mixcloud_cookies', ?)").run(
+    JSON.stringify(cookies),
+  );
+  if (!suppressCloudHooks) {
+    cloudHooks?.onSaveSettings?.('mixcloud_cookies', cookies);
   }
 }
 
@@ -622,6 +656,7 @@ export function loadLocalSnapshotForCloudSync() {
     settings: getDbSettings(),
     autoPollState: getDbAutoPollState(),
     youtubeCookies: getDbYouTubeCookies(),
+    mixcloudCookies: getDbMixcloudCookies(),
     history: loadDbHistory(),
     tracked: getDbTrackedReleases(),
     seen: loadDbSeenTracklists(500),
@@ -633,6 +668,7 @@ export function applyCloudBootstrapToLocalDb(data: {
   settings?: Partial<AppSettings> | null;
   autoPollState?: Partial<AutoPollState> | null;
   youtubeCookies?: Partial<StoredYouTubeCookies> | null;
+  mixcloudCookies?: Partial<StoredYouTubeCookies> | null;
   history?: PublishedRecord[];
   tracked?: TrackedRelease[];
   seen?: Array<{
@@ -682,6 +718,18 @@ export function applyCloudBootstrapToLocalDb(data: {
         );
       } else if (data.youtubeCookies === null) {
         db.prepare("DELETE FROM settings WHERE key = 'youtube_cookies'").run();
+      }
+
+      if (data.mixcloudCookies && typeof data.mixcloudCookies === 'object' && data.mixcloudCookies.content) {
+        db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('mixcloud_cookies', ?)").run(
+          JSON.stringify({
+            content: String(data.mixcloudCookies.content),
+            lineCount: Number(data.mixcloudCookies.lineCount) || 0,
+            updatedAt: String(data.mixcloudCookies.updatedAt || ''),
+          }),
+        );
+      } else if (data.mixcloudCookies === null) {
+        db.prepare("DELETE FROM settings WHERE key = 'mixcloud_cookies'").run();
       }
 
       if (Array.isArray(data.history)) {

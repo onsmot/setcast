@@ -5,6 +5,7 @@ import type {
   GenreOption,
   GitHubConfigStatus,
   GitHubWorkflowRun,
+  MixcloudCookiesStatus,
   PublishedRecord,
   PublishJob,
   PublishMode,
@@ -42,6 +43,11 @@ interface BootstrapPayload {
     lastPollResult: { scanned: number; enqueued: number } | null;
   } | null;
   youtubeCookies: {
+    content?: string;
+    lineCount?: number;
+    updatedAt?: string;
+  } | null;
+  mixcloudCookies?: {
     content?: string;
     lineCount?: number;
     updatedAt?: string;
@@ -222,6 +228,9 @@ function formatLocalProxyError(status: number, rawError?: string): string {
 }
 
 function formatCloudflareError(status: number, rawError?: string): string {
+  if (status === 400 && rawError === 'Invalid settings key') {
+    return 'В Cloudflare Worker всё ещё задеплоена старая версия кода (не знает ключ mixcloud_cookies). Скопируйте обновлённый файл cloudflare/worker.ts в Cloudflare Dashboard и нажмите Deploy.';
+  }
   if (status === 401 || status === 403) {
     return rawError || 'Неверный STATE_SECRET для Cloudflare Worker (HTTP 401/403).';
   }
@@ -319,6 +328,7 @@ async function fetchBootstrapDirect(force = false): Promise<BootstrapPayload> {
       settings: DEFAULT_SETTINGS,
       autoPollState: { lastPollAt: null, lastPollResult: null },
       youtubeCookies: null,
+      mixcloudCookies: null,
       telegramMeta: null,
       history: [],
       jobs: [],
@@ -585,6 +595,89 @@ export async function deleteYouTubeCookies(): Promise<{ cookies: YouTubeCookiesS
   await workerFetch('/db/settings', {
     method: 'PUT',
     body: JSON.stringify({ key: 'youtube_cookies', value: null }),
+  });
+  invalidateBootstrapCache();
+  return { cookies: { configured: false, lineCount: 0 } };
+}
+
+export async function fetchMixcloudCookies(): Promise<{ cookies: MixcloudCookiesStatus }> {
+  const data = await fetchBootstrapDirect();
+  const c = data.mixcloudCookies;
+  return {
+    cookies: {
+      configured: Boolean(c?.content && (c.lineCount ?? 0) > 0),
+      lineCount: c?.lineCount ?? 0,
+      updatedAt: c?.updatedAt,
+    },
+  };
+}
+
+export async function saveMixcloudCookies(content: string): Promise<{ cookies: MixcloudCookiesStatus }> {
+  const normalized = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!normalized) {
+    throw new Error('Вставьте содержимое cookies.txt для Mixcloud или выберите файл.');
+  }
+  const cookieLines = normalized
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => {
+      if (!l) return false;
+      if (l.startsWith('#HttpOnly_')) {
+        return l.split('\t').length >= 6;
+      }
+      if (l.startsWith('#')) return false;
+      return l.split('\t').length >= 6;
+    });
+
+  if (cookieLines.length === 0) {
+    throw new Error(
+      'Не найден формат Netscape cookies.txt (строки с табуляцией). Используйте расширение «Get cookies.txt LOCALLY».',
+    );
+  }
+
+  const parsedRows = cookieLines.map((line) => {
+    const clean = line.startsWith('#HttpOnly_') ? line.slice('#HttpOnly_'.length) : line;
+    const cols = clean.split('\t');
+    return {
+      domain: (cols[0] || '').toLowerCase(),
+      name: (cols[5] || '').trim(),
+    };
+  });
+
+  const hasMixcloudDomain = parsedRows.some((r) => r.domain.includes('mixcloud.com'));
+  if (!hasMixcloudDomain) {
+    throw new Error(
+      'В файле cookies.txt нет ни одной cookie для mixcloud.com. Откройте mixcloud.com, войдите в аккаунт и экспортируйте cookies с него.',
+    );
+  }
+
+  const finalText = normalized.startsWith('#')
+    ? `${normalized}\n`
+    : `# Netscape HTTP Cookie File\n${normalized}\n`;
+  const payload = {
+    content: finalText,
+    lineCount: cookieLines.length,
+    updatedAt: new Date().toISOString(),
+  };
+
+  await workerFetch('/db/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ key: 'mixcloud_cookies', value: payload }),
+  });
+  invalidateBootstrapCache();
+  return {
+    cookies: {
+      configured: true,
+      lineCount: payload.lineCount,
+      updatedAt: payload.updatedAt,
+    },
+  };
+}
+
+export async function deleteMixcloudCookies(): Promise<{ cookies: MixcloudCookiesStatus }> {
+  await workerFetch('/db/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ key: 'mixcloud_cookies', value: null }),
   });
   invalidateBootstrapCache();
   return { cookies: { configured: false, lineCount: 0 } };
@@ -1049,6 +1142,7 @@ export interface CloudSyncResponse {
     lastPollResult: { scanned: number; enqueued: number } | null;
   };
   youtubeCookies?: YouTubeCookiesStatus;
+  mixcloudCookies?: MixcloudCookiesStatus;
   telegramConfig?: TelegramConfigStatus;
   githubConfig?: GitHubConfigStatus;
 }
@@ -1161,6 +1255,11 @@ export async function connectCloudDb(payload: {
       lineCount: boot.youtubeCookies?.lineCount ?? 0,
       updatedAt: boot.youtubeCookies?.updatedAt,
     },
+    mixcloudCookies: {
+      configured: Boolean(boot.mixcloudCookies?.content && (boot.mixcloudCookies.lineCount ?? 0) > 0),
+      lineCount: boot.mixcloudCookies?.lineCount ?? 0,
+      updatedAt: boot.mixcloudCookies?.updatedAt,
+    },
     telegramConfig: tgRes?.config,
     githubConfig: getGitHubConfigStatus(),
   };
@@ -1183,6 +1282,11 @@ export async function syncCloudDbNow(): Promise<CloudSyncResponse> {
       configured: Boolean(boot.youtubeCookies?.content && (boot.youtubeCookies.lineCount ?? 0) > 0),
       lineCount: boot.youtubeCookies?.lineCount ?? 0,
       updatedAt: boot.youtubeCookies?.updatedAt,
+    },
+    mixcloudCookies: {
+      configured: Boolean(boot.mixcloudCookies?.content && (boot.mixcloudCookies.lineCount ?? 0) > 0),
+      lineCount: boot.mixcloudCookies?.lineCount ?? 0,
+      updatedAt: boot.mixcloudCookies?.updatedAt,
     },
     telegramConfig: tgRes?.config,
     githubConfig: getGitHubConfigStatus(),
