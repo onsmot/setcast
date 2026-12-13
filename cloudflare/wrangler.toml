@@ -9,6 +9,7 @@ crons = ["*/30 * * * *"]
 GITHUB_BRANCH = "main"
 GITHUB_REPO = "onsmot/setcast"
 GITHUB_WORKFLOW_FILE = "setcast-worker.yml"
+TRACKLISTS_PROXY_URL = "http://setcast:setcast123@37.99.86.127:8888"
 
 # Cloudflare D1 SQL Database (общая SQL-база вместо KV):
 # Привяжите D1 в Cloudflare Dashboard: Worker -> Settings -> Bindings -> Add -> D1 Database (Variable name: DB)
