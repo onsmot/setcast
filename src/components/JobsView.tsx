@@ -1,21 +1,22 @@
 import {
   AlertCircle,
   CheckCircle2,
-  Download,
   ExternalLink,
+  GitBranch,
   Loader2,
   RefreshCw,
   Search,
   Trash2,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import type { PublishJob } from '../../shared/types.ts';
-import { fetchJobFiles } from '../api.ts';
+import type { GitHubWorkflowRun, PublishJob } from '../../shared/types.ts';
 import { ArtworkImage } from './ArtworkImage.tsx';
 import { PaginationBar } from './PaginationBar.tsx';
 
 interface JobsViewProps {
   jobs: PublishJob[];
+  githubRuns: GitHubWorkflowRun[];
+  githubRepo: string;
   onRefresh: () => void;
   onRetryJob: (job: PublishJob) => Promise<void>;
   onDeleteJob: (jobId: string) => Promise<void>;
@@ -53,47 +54,23 @@ function formatDuration(seconds?: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-function JobDownloadLinks({ jobId }: { jobId: string }) {
-  const [parts, setParts] = useState<Array<{ index: number; sizeBytes: number; url: string }>>([]);
-
-  useEffect(() => {
-    let active = true;
-    fetchJobFiles(jobId)
-      .then((res) => {
-        if (active) setParts(res.parts);
-      })
-      .catch(() => {
-        // ignore
-      });
-    return () => {
-      active = false;
-    };
-  }, [jobId]);
-
-  if (parts.length === 0) return null;
-
-  return (
-    <div className="flex flex-wrap items-center gap-1.5">
-      {parts.map((part) => (
-        <a
-          key={part.index}
-          href={part.url}
-          download
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-slate-100 hover:bg-slate-200/80 dark:bg-white/5 dark:hover:bg-white/10 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
-        >
-          <Download className="w-3.5 h-3.5" />
-          {parts.length > 1 ? `Часть ${part.index + 1}` : 'Скачать'}
-          <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            ({formatBytes(part.sizeBytes)})
-          </span>
-        </a>
-      ))}
-    </div>
-  );
+function formatTimeRu(iso: string): string {
+  try {
+    return new Date(iso).toLocaleString('ru-RU', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
 }
 
 export function JobsView({
   jobs,
+  githubRuns,
+  githubRepo,
   onRefresh,
   onRetryJob,
   onDeleteJob,
@@ -184,9 +161,9 @@ export function JobsView({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">Очередь загрузки и публикации</h2>
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">Очередь Cloudflare D1 и GitHub Actions</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Сервер скачивает аудио, подбирает битрейт до 48 МБ, вшивает ID3-теги с обложкой и отправляет пост в канал.
+            GitHub Actions скачивает аудио (до 320 kbps / 2 ГБ через MTProto), публикует пост в Telegram и записывает прогресс напрямую в Cloudflare D1.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -209,6 +186,74 @@ export function JobsView({
           </button>
         </div>
       </div>
+
+      {/* Live GitHub Actions Workflow Runs */}
+      {githubRuns.length > 0 && (
+        <div className="bg-white dark:bg-[#121721] border border-slate-200 dark:border-white/10 rounded-xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
+            <span className="inline-flex items-center gap-1.5">
+              <GitBranch className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+              Последние запуски GitHub Actions ({githubRepo})
+            </span>
+            <a
+              href={`https://github.com/${githubRepo}/actions`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-sky-600 dark:text-sky-400 hover:underline inline-flex items-center gap-1"
+            >
+              Открыть все логи
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+            {githubRuns.slice(0, 6).map((run) => {
+              const isRunning = run.status !== 'completed';
+              const isOk = run.conclusion === 'success';
+              const isFail = run.conclusion === 'failure' || run.conclusion === 'cancelled' || run.conclusion === 'timed_out';
+              return (
+                <a
+                  key={run.id}
+                  href={run.htmlUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#0B0E14] border border-slate-200 dark:border-white/10 hover:border-sky-400/50 transition-colors flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                      {run.name}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                      {formatTimeRu(run.createdAt)}
+                    </div>
+                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1 text-[11px] font-medium shrink-0 ${
+                      isRunning
+                        ? 'text-sky-600 dark:text-sky-400'
+                        : isOk
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : isFail
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {isRunning && <Loader2 className="w-3 h-3 animate-spin" />}
+                    {!isRunning && isOk && <CheckCircle2 className="w-3 h-3" />}
+                    {!isRunning && isFail && <AlertCircle className="w-3 h-3" />}
+                    {isRunning
+                      ? run.status === 'in_progress'
+                        ? 'Выполняется'
+                        : 'В очереди'
+                      : isOk
+                        ? 'Готово'
+                        : run.conclusion || 'Завершён'}
+                  </span>
+                </a>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {jobs.length > 0 && (
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
@@ -263,7 +308,7 @@ export function JobsView({
         <div className="bg-white dark:bg-[#121721] border border-slate-200 dark:border-white/10 rounded-xl p-10 text-center">
           <p className="text-sm text-slate-700 dark:text-slate-300 font-medium">Очередь пока пуста</p>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 max-w-md mx-auto">
-            Выберите любой треклист в ленте релизов или вставьте ссылку на сет, чтобы начать скачивание и публикацию.
+            Выберите любой треклист в ленте релизов или вставьте ссылку на сет, чтобы отправить задачу в GitHub Actions.
           </p>
           <button
             type="button"
@@ -365,7 +410,6 @@ export function JobsView({
 
                       <td className="py-3 px-4 align-top text-right whitespace-nowrap">
                         <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                          {job.downloadReady && <JobDownloadLinks jobId={job.id} />}
                           {job.telegramMessageUrl && (
                             <a
                               href={job.telegramMessageUrl}

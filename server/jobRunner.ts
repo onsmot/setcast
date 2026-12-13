@@ -109,6 +109,22 @@ function updateJob(jobId: string, patch: Partial<PublishJob>): PublishJob | unde
   return updated;
 }
 
+export function failOrphanedActiveJobsFromDb(): number {
+  const activeStatuses = new Set(['queued', 'scraping', 'downloading', 'transcoding', 'uploading']);
+  let count = 0;
+  for (const job of jobsMap.values()) {
+    if (activeStatuses.has(job.status)) {
+      updateJob(job.id, {
+        status: 'failed',
+        progressText: 'Прервано в прошлом запуске (будет обработано заново)',
+        error: 'Interrupted previous worker run',
+      });
+      count++;
+    }
+  }
+  return count;
+}
+
 export function restorePendingJobsFromDb(): void {
   const activeStatuses = new Set(['queued', 'scraping', 'downloading', 'transcoding', 'uploading']);
   for (const job of jobsMap.values()) {
@@ -223,24 +239,45 @@ async function processNextJob(): Promise<void> {
 
         const useMtprotoUpload = job.sendToTelegram ? isMtprotoConfigured() : true;
         const downloadable = mediaSources.filter((s) => s.downloadable);
+        let audioDownloadWarning: string | undefined;
         if (downloadable.length > 0 || job.customAudioUrl) {
-          prep = await downloadAndPrepareAudio({
-            jobId,
-            mediaSources,
-            format: job.format,
-            title: details.setTitle,
-            performer: details.performer,
-            album: details.title,
-            genre: details.genres,
-            date: details.date,
-            artworkUrl: effectiveArtworkUrl,
-            splitLongSets: settings.splitLongSets,
-            allowLargeMtproto: useMtprotoUpload,
-            onStage: (stage, text) => {
-              updateJob(jobId, { status: stage, progressText: text });
-            },
-          });
-          jobFilesMap.set(jobId, prep.audioPaths);
+          try {
+            prep = await downloadAndPrepareAudio({
+              jobId,
+              mediaSources,
+              format: job.format,
+              title: details.setTitle,
+              performer: details.performer,
+              album: details.title,
+              genre: details.genres,
+              date: details.date,
+              artworkUrl: effectiveArtworkUrl,
+              splitLongSets: settings.splitLongSets,
+              allowLargeMtproto: useMtprotoUpload,
+              onStage: (stage, text) => {
+                updateJob(jobId, { status: stage, progressText: text });
+              },
+            });
+            jobFilesMap.set(jobId, prep.audioPaths);
+          } catch (audioErr) {
+            if (!job.sendToTelegram) {
+              throw audioErr;
+            }
+            // Publish post in its exact chronological slot without audio and track it for retry
+            audioDownloadWarning = audioErr instanceof Error ? audioErr.message : String(audioErr);
+            console.warn(`[jobRunner] Audio download failed for ${details.id}, publishing without audio to preserve order: ${audioDownloadWarning}`);
+            prep.audioPaths = [];
+            prep.totalSizeBytes = 0;
+            if (effectiveArtworkUrl) {
+              try {
+                const art = await prepareArtworkFiles(effectiveArtworkUrl, sanitizeJobFileId(jobId));
+                prep.coverHqPath = art.coverHqPath;
+                prep.thumbPath = art.thumbPath;
+              } catch {
+                // ignore artwork fallback error
+              }
+            }
+          }
         } else if (effectiveArtworkUrl) {
           const art = await prepareArtworkFiles(effectiveArtworkUrl, sanitizeJobFileId(jobId));
           prep.coverHqPath = art.coverHqPath;
@@ -367,7 +404,9 @@ async function processNextJob(): Promise<void> {
         updateJob(jobId, {
           status: 'completed',
           progressText: job.sendToTelegram
-            ? 'Опубликовано в Telegram-канал'
+            ? audioDownloadWarning
+              ? 'Опубликовано без аудио (поставлено в доотслеживание)'
+              : 'Опубликовано в Telegram-канал'
             : 'Аудиофайл готов к скачиванию',
           telegramMessageId,
           telegramMessageUrl,
@@ -391,6 +430,20 @@ async function processNextJob(): Promise<void> {
           status: 'failed',
           lastError: msg,
         });
+        // Cancel remaining queued Telegram jobs in this batch so newer sets never jump ahead out of order
+        if (job.sendToTelegram && activeQueue.length > 0) {
+          while (activeQueue.length > 0) {
+            const pendingId = activeQueue.shift()!;
+            const pendingJob = jobsMap.get(pendingId);
+            if (pendingJob && pendingJob.sendToTelegram) {
+              updateJob(pendingId, {
+                status: 'failed',
+                progressText: 'Отложено для сохранения строгого порядка публикаций',
+                error: 'Deferred after earlier job error to preserve strict chronological order',
+              });
+            }
+          }
+        }
       }
     }
   } finally {
@@ -689,44 +742,75 @@ export async function runAutoPollOnce(options?: {
     return { scanned: 0, enqueued: 0 };
   }
 
-  const maxEnqueue = Math.max(1, Math.min(20, options?.maxEnqueue ?? 10));
+  const maxEnqueue = Math.max(1, Math.min(20, options?.maxEnqueue ?? 8));
   const genresToCheck = settings.autoPublishGenres.length > 0 ? settings.autoPublishGenres : [''];
   let totalScanned = 0;
-  let totalEnqueued = 0;
+
+  type CandidateItem = Awaited<ReturnType<typeof fetchLatestTracklists>>[number];
+  const candidateMap = new Map<string, CandidateItem>();
 
   for (const genreSlug of genresToCheck) {
     try {
       const list = await fetchLatestTracklists({ genreSlug });
       totalScanned += list.length;
-
       for (const item of list) {
-        // Never publish or auto-enqueue any tracklist already published OR already seen/processed (including pinned exclusives)
-        if (isTracklistPublished(item.id) || isTracklistSeenOrHandled(item.id)) continue;
-
-        const alreadyQueued = Array.from(jobsMap.values()).some(
-          (j) =>
-            j.tracklistId === item.id &&
-            j.status !== 'failed',
-        );
-        if (alreadyQueued) continue;
-
-        enqueuePublishJob({
-          tracklistId: item.id,
-          tracklistUrl: item.url,
-          title: item.title,
-          artworkUrl: item.artworkUrl,
-          format: settings.audioFormat,
-          publishMode: settings.publishMode,
-          sendToTelegram: true,
-          isExclusive: Boolean(item.kicker),
-        });
-        totalEnqueued++;
-        if (totalEnqueued >= maxEnqueue) break;
+        if (!candidateMap.has(item.id)) {
+          candidateMap.set(item.id, item);
+        }
       }
-      if (totalEnqueued >= maxEnqueue) break;
     } catch {
       // continue next genre
     }
+  }
+
+  let orderedNewestFirst = Array.from(candidateMap.values());
+  // If multiple genres were combined, align order with main 1001Tracklists Last Added feed
+  if (genresToCheck.length > 1) {
+    try {
+      const mainLastAdded = await fetchLatestTracklists({ genreSlug: '' });
+      const rankById = new Map<string, number>();
+      mainLastAdded.forEach((it, idx) => rankById.set(it.id, idx));
+      orderedNewestFirst.sort((a, b) => {
+        const ra = rankById.get(a.id);
+        const rb = rankById.get(b.id);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+        return 0;
+      });
+    } catch {
+      // keep collected order if main feed is temporarily unavailable
+    }
+  }
+
+  const unseen = orderedNewestFirst.filter((item) => {
+    if (isTracklistPublished(item.id) || isTracklistSeenOrHandled(item.id)) return false;
+    const alreadyQueued = Array.from(jobsMap.values()).some(
+      (j) => j.tracklistId === item.id && j.status !== 'failed',
+    );
+    return !alreadyQueued;
+  });
+
+  // Separate pinned exclusives (kicker) from chronological Last Added items,
+  // then reverse normal Last Added items so OLDEST unposted set is published FIRST
+  // and NEWEST top set on 1001Tracklists lands at the bottom of Telegram channel.
+  const pinnedNew = unseen.filter((item) => Boolean(item.kicker));
+  const chronologicalOldestFirst = unseen.filter((item) => !item.kicker).reverse();
+  const batchToEnqueue = [...pinnedNew, ...chronologicalOldestFirst].slice(0, maxEnqueue);
+
+  let totalEnqueued = 0;
+  for (const item of batchToEnqueue) {
+    enqueuePublishJob({
+      tracklistId: item.id,
+      tracklistUrl: item.url,
+      title: item.title,
+      artworkUrl: item.artworkUrl,
+      format: settings.audioFormat,
+      publishMode: settings.publishMode,
+      sendToTelegram: true,
+      isExclusive: Boolean(item.kicker),
+    });
+    totalEnqueued++;
   }
 
   // Background check for previously published releases missing audio or timecodes

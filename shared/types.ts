@@ -193,3 +193,23 @@ export interface CloudDbStatus {
   lastSyncAt?: string;
   lastError?: string;
 }
+
+export interface GitHubConfigStatus {
+  repo: string;
+  branch: string;
+  workflowFile: string;
+  hasPat: boolean;
+  maskedPat: string;
+  viaWorkerConfigured: boolean;
+}
+
+export interface GitHubWorkflowRun {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  event: string;
+  htmlUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}

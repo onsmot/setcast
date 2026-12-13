@@ -11,7 +11,7 @@ import type {
   TracklistScrollCursor,
   TracklistSummary,
 } from '../shared/types.ts';
-import { getScraperProxyUrl } from './store.ts';
+import { getScraperProxyUrl } from './proxyState.ts';
 
 const require = createRequire(import.meta.url);
 

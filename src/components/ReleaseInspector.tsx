@@ -1,7 +1,6 @@
 import {
   Check,
   Clock,
-  Download,
   ExternalLink,
   ImagePlus,
   Music2,
@@ -582,35 +581,25 @@ export function ReleaseInspector({
 
         {/* Primary actions */}
         <div className="mt-4 flex flex-col sm:flex-row gap-2.5">
-          {telegramConfigured ? (
-            <button
-              type="button"
-              disabled={!canStart || submitting !== null}
-              onClick={() => handleAction(true)}
-              className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-medium bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors whitespace-nowrap"
-            >
-              <Send className="w-4 h-4 shrink-0" />
-              {submitting === 'telegram' ? 'Постановка в очередь...' : 'Скачать и отправить в Telegram'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-medium bg-amber-50 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 border border-amber-300 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 transition-colors whitespace-nowrap"
-            >
-              Подключить Telegram бота
-            </button>
-          )}
-
           <button
             type="button"
             disabled={!canStart || submitting !== null}
-            onClick={() => handleAction(false)}
-            className="inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-medium bg-slate-100 dark:bg-[#0B0E14] hover:bg-slate-200 dark:hover:bg-white/5 border border-slate-200 dark:border-white/10 disabled:opacity-40 disabled:cursor-not-allowed text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap"
+            onClick={() => handleAction(true)}
+            className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-medium bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors whitespace-nowrap"
           >
-            <Download className="w-4 h-4 shrink-0" />
-            {submitting === 'download' ? 'Подготовка...' : `Только ${format.toUpperCase()}`}
+            <Send className="w-4 h-4 shrink-0" />
+            {submitting === 'telegram' ? 'Запуск в GitHub Actions...' : 'Опубликовать в Telegram'}
           </button>
+
+          {!telegramConfigured && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-medium bg-amber-50 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 border border-amber-300 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 transition-colors whitespace-nowrap"
+            >
+              Настройки Cloudflare / GitHub
+            </button>
+          )}
         </div>
 
         {publishedRecord && onOpenEditPublished && telegramConfigured && (

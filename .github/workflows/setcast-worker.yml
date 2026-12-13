@@ -21,6 +21,21 @@ on:
         required: false
         default: ''
         type: string
+      format:
+        description: 'Optional audio format override (mp3 or m4a)'
+        required: false
+        default: ''
+        type: string
+      publish_mode:
+        description: 'Optional publish mode override'
+        required: false
+        default: ''
+        type: string
+      custom_audio_url:
+        description: 'Optional custom audio URL override'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: setcast-worker
@@ -29,7 +44,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 55
 
     steps:
       - name: Checkout repository
@@ -59,6 +74,9 @@ jobs:
           WORKER_MODE: ${{ github.event.inputs.mode || 'poll' }}
           TRACKLIST_URL: ${{ github.event.inputs.tracklist_url || '' }}
           NOTIFY_CHAT_ID: ${{ github.event.inputs.notify_chat_id || '' }}
+          AUDIO_FORMAT_OVERRIDE: ${{ github.event.inputs.format || '' }}
+          PUBLISH_MODE_OVERRIDE: ${{ github.event.inputs.publish_mode || '' }}
+          CUSTOM_AUDIO_URL_OVERRIDE: ${{ github.event.inputs.custom_audio_url || '' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -68,5 +86,5 @@ jobs:
           CF_STATE_SECRET: ${{ secrets.CF_STATE_SECRET }}
           TRACKLISTS_PROXY_URL: ${{ secrets.TRACKLISTS_PROXY_URL }}
           AUTO_POLL_GENRES: ${{ vars.AUTO_POLL_GENRES || '' }}
-          MAX_PER_RUN: '4'
+          MAX_PER_RUN: '8'
         run: npx tsx scripts/gh-worker.ts

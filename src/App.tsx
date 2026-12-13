@@ -19,7 +19,8 @@ import type {
   AudioFormat,
   CloudDbStatus,
   GenreOption,
-  MtprotoConfigStatus,
+  GitHubConfigStatus,
+  GitHubWorkflowRun,
   PublishedRecord,
   PublishJob,
   PublishMode,
@@ -37,25 +38,25 @@ import {
   createJob,
   deleteHistoryRecord,
   deleteJob,
-  deleteMtprotoConfig,
   deleteYouTubeCookies,
   disconnectCloudDbApi,
   extractTracklistToAudioCaption,
   fetchCloudDbConfig,
   fetchGenres,
+  fetchGitHubWorkflowRuns,
   fetchHistory,
   fetchJobs,
-  fetchMtprotoConfig,
   fetchScraperProxy,
   fetchSettings,
   fetchTelegramConfig,
   fetchTracklists,
   fetchYouTubeCookies,
+  getGitHubConfigStatus,
   importTracklistHtml,
   inspectTracklist,
   loadMoreTracklistsApi,
-  saveAndVerifyMtprotoConfig,
   saveAndVerifyTelegramConfig,
+  saveGitHubConfig,
   saveScraperProxy,
   saveSettings,
   saveYouTubeCookies,
@@ -155,13 +156,6 @@ export default function App() {
     maskedToken: '',
     channelId: '',
   });
-  const [mtprotoConfig, setMtprotoConfig] = useState<MtprotoConfigStatus>({
-    configured: false,
-    fromEnv: false,
-    maskedApiId: '',
-    maskedApiHash: '',
-    hasSession: false,
-  });
   const [proxyStatus, setProxyStatus] = useState<ScraperProxyStatus>({
     configured: false,
     fromEnv: false,
@@ -177,6 +171,8 @@ export default function App() {
     url: '',
     maskedSecret: '',
   });
+  const [githubConfig, setGithubConfig] = useState<GitHubConfigStatus>(() => getGitHubConfigStatus());
+  const [githubRuns, setGithubRuns] = useState<GitHubWorkflowRun[]>([]);
   const [editingPost, setEditingPost] = useState<{
     record: PublishedRecord;
     details?: TracklistDetails | null;
@@ -221,30 +217,33 @@ export default function App() {
   }, []);
 
   const refreshSidebarData = useCallback(async () => {
-    try {
-      const [jobsRes, histRes, setRes, tgRes, mtRes, proxyRes, ytCookiesRes, cloudRes] = await Promise.all([
+    setGithubConfig(getGitHubConfigStatus());
+    const [jobsRes, histRes, setRes, tgRes, proxyRes, ytCookiesRes, cloudRes, ghRunsRes] =
+      await Promise.allSettled([
         fetchJobs(),
         fetchHistory(),
         fetchSettings(),
         fetchTelegramConfig(),
-        fetchMtprotoConfig(),
         fetchScraperProxy(),
         fetchYouTubeCookies(),
         fetchCloudDbConfig(),
+        fetchGitHubWorkflowRuns(),
       ]);
-      setJobs(jobsRes.jobs);
-      setHistory(histRes.history);
+
+    if (jobsRes.status === 'fulfilled') setJobs(jobsRes.value.jobs);
+    if (histRes.status === 'fulfilled') {
+      setHistory(histRes.value.history);
       setHistoryLoaded(true);
-      setSettings(setRes.settings);
-      setAutoPollStatus(setRes.autoPollStatus);
-      setTelegramConfig(tgRes.config);
-      setMtprotoConfig(mtRes.mtproto);
-      setProxyStatus(proxyRes.proxy);
-      setYoutubeCookiesStatus(ytCookiesRes.cookies);
-      setCloudConfig(cloudRes.cloud);
-    } catch {
-      // ignore initial background failure
     }
+    if (setRes.status === 'fulfilled') {
+      setSettings(setRes.value.settings);
+      setAutoPollStatus(setRes.value.autoPollStatus);
+    }
+    if (tgRes.status === 'fulfilled') setTelegramConfig(tgRes.value.config);
+    if (proxyRes.status === 'fulfilled') setProxyStatus(proxyRes.value.proxy);
+    if (ytCookiesRes.status === 'fulfilled') setYoutubeCookiesStatus(ytCookiesRes.value.cookies);
+    if (cloudRes.status === 'fulfilled') setCloudConfig(cloudRes.value.cloud);
+    if (ghRunsRes.status === 'fulfilled') setGithubRuns(ghRunsRes.value.runs);
   }, []);
 
   useEffect(() => {
@@ -258,10 +257,14 @@ export default function App() {
     void loadFeed(selectedGenre, onlyAudio);
   }, [selectedGenre, onlyAudio, loadFeed]);
 
-  // Poll jobs continuously while active jobs exist or when viewing Jobs tab
+  // Poll jobs & GitHub Actions runs while active jobs/runs exist or when viewing Jobs tab
   const hasActiveJobs = useMemo(
     () => jobs.some((j) => j.status !== 'completed' && j.status !== 'failed'),
     [jobs],
+  );
+  const hasActiveRuns = useMemo(
+    () => githubRuns.some((r) => r.status !== 'completed'),
+    [githubRuns],
   );
 
   useEffect(() => {
@@ -273,15 +276,23 @@ export default function App() {
         })
         .catch(() => {});
     }
+    if (activeTab === 'jobs') {
+      fetchGitHubWorkflowRuns()
+        .then((res) => setGithubRuns(res.runs))
+        .catch(() => {});
+    }
   }, [activeTab]);
 
   useEffect(() => {
-    if (!hasActiveJobs && activeTab !== 'jobs') return;
+    if (!hasActiveJobs && !hasActiveRuns && activeTab !== 'jobs') return;
     const timer = setInterval(() => {
       fetchJobs()
         .then((res) => setJobs(res.jobs))
         .catch(() => {});
-      if (hasActiveJobs) {
+      fetchGitHubWorkflowRuns()
+        .then((res) => setGithubRuns(res.runs))
+        .catch(() => {});
+      if (hasActiveJobs || hasActiveRuns) {
         fetchHistory()
           .then((res) => {
             setHistory(res.history);
@@ -289,9 +300,9 @@ export default function App() {
           })
           .catch(() => {});
       }
-    }, 1000);
+    }, 4000);
     return () => clearInterval(timer);
-  }, [hasActiveJobs, activeTab]);
+  }, [hasActiveJobs, hasActiveRuns, activeTab]);
 
   useLockBodyScroll(inspectorOpen || Boolean(editingPost) || mobileMenuOpen);
 
@@ -306,39 +317,42 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [inspectorOpen]);
 
-  const handleInspectUrl = useCallback(async (url: string, idHint?: string, summary?: TracklistSummary) => {
-    setRequestedUrl(url);
-    setSelectedId(idHint || null);
-    setInspectLoading(true);
-    setInspectError(null);
-    setInspectorOpen(true);
-    setActiveTab('releases');
-    try {
-      const res = await inspectTracklist(url, summary);
-      setInspectedDetails(res.details);
-      setInspectedPublished(res.published);
-      setSelectedId(res.details.id);
-      const platforms = Array.from(new Set(res.details.mediaSources.map((s) => s.platform)));
-      const hasDownload = res.details.mediaSources.some((s) => s.downloadable);
-      setReleases((prev) =>
-        prev.map((r) =>
-          r.id === res.details.id
-            ? {
-                ...r,
-                artworkUrl: res.details.artworkUrl || r.artworkUrl,
-                platforms,
-                hasDownloadableSource: hasDownload,
-                audioStatus: hasDownload ? 'available' : 'none',
-              }
-            : r,
-        ),
-      );
-    } catch (err) {
-      setInspectError(err instanceof Error ? err.message : 'Ошибка загрузки треклиста');
-    } finally {
-      setInspectLoading(false);
-    }
-  }, []);
+  const handleInspectUrl = useCallback(
+    async (url: string, idHint?: string, summary?: TracklistSummary) => {
+      setRequestedUrl(url);
+      setSelectedId(idHint || null);
+      setInspectLoading(true);
+      setInspectError(null);
+      setInspectorOpen(true);
+      setActiveTab('releases');
+      try {
+        const res = await inspectTracklist(url, summary);
+        setInspectedDetails(res.details);
+        setInspectedPublished(history.some((h) => h.tracklistId === res.details.id));
+        setSelectedId(res.details.id);
+        const platforms = Array.from(new Set(res.details.mediaSources.map((s) => s.platform)));
+        const hasDownload = res.details.mediaSources.some((s) => s.downloadable);
+        setReleases((prev) =>
+          prev.map((r) =>
+            r.id === res.details.id
+              ? {
+                  ...r,
+                  artworkUrl: res.details.artworkUrl || r.artworkUrl,
+                  platforms,
+                  hasDownloadableSource: hasDownload,
+                  audioStatus: hasDownload ? 'available' : 'none',
+                }
+              : r,
+          ),
+        );
+      } catch (err) {
+        setInspectError(err instanceof Error ? err.message : 'Ошибка загрузки треклиста');
+      } finally {
+        setInspectLoading(false);
+      }
+    },
+    [history],
+  );
 
   const handleDirectUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -351,7 +365,7 @@ export default function App() {
       const res = await importTracklistHtml(html, urlHint);
       setInspectError(null);
       setInspectedDetails(res.details);
-      setInspectedPublished(res.published);
+      setInspectedPublished(history.some((h) => h.tracklistId === res.details.id));
       setSelectedId(res.details.id);
       const platforms = Array.from(new Set(res.details.mediaSources.map((s) => s.platform)));
       const hasDownload = res.details.mediaSources.some((s) => s.downloadable);
@@ -375,7 +389,7 @@ export default function App() {
           : `Загружено из HTML: ${res.details.tracks.length} треков (на странице без таймкодов)`,
       );
     },
-    [showToast],
+    [history, showToast],
   );
 
   const handleLoadMoreFromSite = useCallback(async () => {
@@ -433,12 +447,15 @@ export default function App() {
       });
       setJobs((prev) => [res.job, ...prev]);
       showToast(
-        params.sendToTelegram
-          ? 'Сет добавлен в очередь на скачивание и отправку в Telegram'
-          : 'Сет добавлен в очередь на скачивание',
+        res.dispatchedVia === 'github'
+          ? 'Задача запущена напрямую в GitHub Actions'
+          : 'Задача отправлена в GitHub Actions через Cloudflare',
       );
       setInspectorOpen(false);
       setActiveTab('jobs');
+      fetchGitHubWorkflowRuns()
+        .then((r) => setGithubRuns(r.runs))
+        .catch(() => {});
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Ошибка запуска', true);
     }
@@ -446,8 +463,8 @@ export default function App() {
 
   const handleQuickPublish = async (item: TracklistSummary, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!telegramConfig.configured) {
-      showToast('Сначала укажите токен Telegram-бота и ID канала в настройках', true);
+    if (!cloudConfig.configured && !githubConfig.hasPat) {
+      showToast('Подключите Cloudflare Worker или GitHub PAT во вкладке «Настройки бота»', true);
       setActiveTab('settings');
       return;
     }
@@ -462,9 +479,16 @@ export default function App() {
         sendToTelegram: true,
       });
       setJobs((prev) => [res.job, ...prev]);
-      showToast(`«${item.title}» добавлен в очередь публикации`);
+      showToast(
+        res.dispatchedVia === 'github'
+          ? `«${item.title}» запущен напрямую в GitHub Actions`
+          : `«${item.title}» отправлен в GitHub Actions через Cloudflare`,
+      );
+      fetchGitHubWorkflowRuns()
+        .then((r) => setGithubRuns(r.runs))
+        .catch(() => {});
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Ошибка постановки в очередь', true);
+      showToast(err instanceof Error ? err.message : 'Ошибка запуска GitHub Actions', true);
     }
   };
 
@@ -1002,11 +1026,11 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={(e) => void handleQuickPublish(item, e)}
-                                className="px-3 py-2 rounded-lg text-xs font-medium bg-slate-50 dark:bg-[#0B0E14] hover:bg-sky-500 border border-slate-200 dark:border-white/10 hover:border-sky-500 text-slate-700 dark:text-slate-200 hover:text-white inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                                title="Скачать и отправить в Telegram"
+                                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-500 hover:bg-sky-400 text-white inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                                title="Опубликовать в Telegram через GitHub Actions"
                               >
                                 <Send className="w-3.5 h-3.5" />
-                                <span className="hidden sm:inline">В канал</span>
+                                <span className="hidden sm:inline">Опубликовать</span>
                               </button>
                             )}
                           </div>
@@ -1092,7 +1116,7 @@ export default function App() {
                           : undefined
                       }
                       settings={settings}
-                      telegramConfigured={telegramConfig.configured}
+                      telegramConfigured={cloudConfig.configured || githubConfig.hasPat || telegramConfig.configured}
                       onStartJob={handleStartJobFromInspector}
                       onImportHtml={handleImportHtml}
                       onOpenEditPublished={(record, details) => {
@@ -1114,8 +1138,11 @@ export default function App() {
           {activeTab === 'jobs' && (
             <JobsView
               jobs={jobs}
+              githubRuns={githubRuns}
+              githubRepo={githubConfig.repo}
               onRefresh={() => {
-                void fetchJobs().then((res) => setJobs(res.jobs));
+                void fetchJobs().then((res) => setJobs(res.jobs)).catch(() => {});
+                void fetchGitHubWorkflowRuns().then((res) => setGithubRuns(res.runs)).catch(() => {});
               }}
               onRetryJob={async (job) => {
                 const res = await createJob({
@@ -1126,11 +1153,19 @@ export default function App() {
                   artworkUrl: job.artworkUrl,
                   format: job.format,
                   publishMode: job.publishMode,
-                  sendToTelegram: job.sendToTelegram,
+                  sendToTelegram: true,
                   customAudioUrl: job.customAudioUrl,
                   customArtworkUrl: job.customArtworkUrl,
                 });
                 setJobs((prev) => [res.job, ...prev]);
+                showToast(
+                  res.dispatchedVia === 'github'
+                    ? 'Повторный запуск отправлен напрямую в GitHub Actions'
+                    : 'Повторный запуск отправлен в GitHub Actions через Cloudflare',
+                );
+                fetchGitHubWorkflowRuns()
+                  .then((r) => setGithubRuns(r.runs))
+                  .catch(() => {});
               }}
               onDeleteJob={async (jobId) => {
                 const res = await deleteJob(jobId);
@@ -1209,24 +1244,20 @@ export default function App() {
               settings={settings}
               genres={genres}
               telegramConfig={telegramConfig}
-              mtprotoConfig={mtprotoConfig}
               proxyStatus={proxyStatus}
               youtubeCookiesStatus={youtubeCookiesStatus}
               cloudStatus={cloudConfig}
+              githubConfig={githubConfig}
               autoPollStatus={autoPollStatus}
               onSaveTelegram={async (payload) => {
                 const res = await saveAndVerifyTelegramConfig(payload);
                 setTelegramConfig(res.config);
                 return res.verified;
               }}
-              onSaveMtproto={async (payload) => {
-                const res = await saveAndVerifyMtprotoConfig(payload);
-                setMtprotoConfig(res.mtproto);
-                return res.verified;
-              }}
-              onDeleteMtproto={async () => {
-                const res = await deleteMtprotoConfig();
-                setMtprotoConfig(res.mtproto);
+              onSaveGitHub={async (payload) => {
+                const res = await saveGitHubConfig(payload);
+                setGithubConfig(res.github);
+                return res.github;
               }}
               onSaveProxy={async (proxyUrl) => {
                 const res = await saveScraperProxy(proxyUrl);
@@ -1254,6 +1285,15 @@ export default function App() {
                 if (res.youtubeCookies) {
                   setYoutubeCookiesStatus(res.youtubeCookies);
                 }
+                if (res.telegramConfig) {
+                  setTelegramConfig(res.telegramConfig);
+                }
+                if (res.githubConfig) {
+                  setGithubConfig(res.githubConfig);
+                }
+                fetchGitHubWorkflowRuns()
+                  .then((r) => setGithubRuns(r.runs))
+                  .catch(() => {});
                 return res.cloud;
               }}
               onSyncCloudDb={async () => {
@@ -1266,6 +1306,12 @@ export default function App() {
                 setAutoPollStatus(res.autoPollStatus);
                 if (res.youtubeCookies) {
                   setYoutubeCookiesStatus(res.youtubeCookies);
+                }
+                if (res.telegramConfig) {
+                  setTelegramConfig(res.telegramConfig);
+                }
+                if (res.githubConfig) {
+                  setGithubConfig(res.githubConfig);
                 }
                 return res.cloud;
               }}
@@ -1284,9 +1330,13 @@ export default function App() {
                   lastPollAt: res.lastPollAt,
                   lastPollResult: res.lastPollResult,
                 });
-                const jRes = await fetchJobs();
-                setJobs(jRes.jobs);
-                return res.lastPollResult;
+                fetchJobs()
+                  .then((jRes) => setJobs(jRes.jobs))
+                  .catch(() => {});
+                fetchGitHubWorkflowRuns()
+                  .then((r) => setGithubRuns(r.runs))
+                  .catch(() => {});
+                return { dispatchedVia: res.dispatchedVia };
               }}
             />
           )}

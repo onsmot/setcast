@@ -31,12 +31,7 @@ import {
 
 const YOUTUBE_COOKIES_PATH = path.resolve(process.cwd(), 'data', 'youtube-cookies.txt');
 
-// Runtime-only proxy url or environment override
-const runtimeCredentials: {
-  proxyUrl: string;
-} = {
-  proxyUrl: process.env.TRACKLISTS_PROXY_URL?.trim() || '',
-};
+export { getScraperProxyStatus, getScraperProxyUrl, maskProxyUrl, setRuntimeScraperProxyUrl } from './proxyState.ts';
 
 export const jobsMap = new Map<string, PublishJob>();
 export const jobFilesMap = new Map<string, string[]>();
@@ -277,35 +272,6 @@ export function getMtprotoConfigStatus(): MtprotoConfigStatus {
   };
 }
 
-export function getScraperProxyUrl(): string {
-  return runtimeCredentials.proxyUrl || process.env.TRACKLISTS_PROXY_URL?.trim() || '';
-}
-
-export function setRuntimeScraperProxyUrl(proxyUrl: string): void {
-  runtimeCredentials.proxyUrl = proxyUrl.trim();
-}
-
-export function maskProxyUrl(raw: string): string {
-  if (!raw) return '';
-  try {
-    const parsed = new URL(raw);
-    const auth = parsed.username || parsed.password ? '••••••@' : '';
-    const port = parsed.port ? `:${parsed.port}` : '';
-    return `${parsed.protocol}//${auth}${parsed.hostname}${port}`;
-  } catch {
-    return '••••••';
-  }
-}
-
-export function getScraperProxyStatus(): ScraperProxyStatus {
-  const envProxy = process.env.TRACKLISTS_PROXY_URL?.trim() || '';
-  const current = getScraperProxyUrl();
-  return {
-    configured: Boolean(current),
-    fromEnv: Boolean(envProxy && current === envProxy),
-    maskedUrl: maskProxyUrl(current),
-  };
-}
 
 function getEffectiveYouTubeCookies(): { content: string; lineCount: number; updatedAt?: string } | null {
   const stored = getDbYouTubeCookies();

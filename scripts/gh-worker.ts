@@ -3,6 +3,7 @@ import { flushCloudWrites, getCloudDbStatus, syncFromCloudDb } from '../server/c
 import { saveDbAutoPollState } from '../server/db.ts';
 import {
   enqueuePublishJob,
+  failOrphanedActiveJobsFromDb,
   runAutoPollOnce,
   runTrackedReleasesCheckOnce,
   waitForActiveQueueIdle,
@@ -52,6 +53,7 @@ async function main(): Promise<void> {
         `Cloudflare D1 sync failed: ${status.lastError || 'check CF_STATE_URL, CF_STATE_SECRET, and Worker DB binding'}`,
       );
     }
+    failOrphanedActiveJobsFromDb();
   }
 
   try {
@@ -59,9 +61,19 @@ async function main(): Promise<void> {
       if (!tracklistUrl) {
         throw new Error('TRACKLIST_URL is required when WORKER_MODE=single.');
       }
+      const rawFormat = getEnv('AUDIO_FORMAT_OVERRIDE');
+      const rawMode = getEnv('PUBLISH_MODE_OVERRIDE');
+      const customAudioUrl = getEnv('CUSTOM_AUDIO_URL_OVERRIDE') || undefined;
       const job = enqueuePublishJob({
         tracklistUrl,
         sendToTelegram: true,
+        ...(rawFormat === 'mp3' || rawFormat === 'm4a' ? { format: rawFormat } : {}),
+        ...(rawMode === 'photo_then_audio' ||
+        rawMode === 'audio_with_tracklist' ||
+        rawMode === 'audio_only'
+          ? { publishMode: rawMode }
+          : {}),
+        ...(customAudioUrl ? { customAudioUrl } : {}),
       });
       await waitForActiveQueueIdle();
 
@@ -82,7 +94,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    const maxEnqueue = Math.max(1, Math.min(10, Number.parseInt(getEnv('MAX_PER_RUN'), 10) || 4));
+    const maxEnqueue = Math.max(1, Math.min(20, Number.parseInt(getEnv('MAX_PER_RUN'), 10) || 8));
     const pollResult = await runAutoPollOnce({
       awaitTrackedCheck: false,
       maxEnqueue,

@@ -489,7 +489,9 @@ export function clearFinishedDbJobsByTracklistId(tracklistId: string): void {
 export function isTracklistSeenOrHandled(tracklistId: string): boolean {
   if (!tracklistId) return false;
   if (hasDbHistoryRecord(tracklistId)) return true;
-  const seenRow = db.prepare('SELECT 1 FROM seen_tracklists WHERE tracklist_id = ? LIMIT 1').get(tracklistId);
+  const seenRow = db
+    .prepare("SELECT 1 FROM seen_tracklists WHERE tracklist_id = ? AND status = 'published' LIMIT 1")
+    .get(tracklistId);
   if (seenRow) return true;
   const jobRow = db
     .prepare("SELECT 1 FROM jobs WHERE tracklist_id = ? AND status != 'failed' LIMIT 1")
