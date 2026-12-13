@@ -91,37 +91,6 @@ function maskSecret(secret: string): string {
   return `${secret.slice(0, 3)}••••••${secret.slice(-3)}`;
 }
 
-export function formatNetworkError(err: unknown, targetUrl?: string): string {
-  if (!err) return targetUrl ? `[${targetUrl}] unknown error` : 'unknown error';
-  const parts: string[] = [];
-  if (targetUrl) {
-    parts.push(`target: ${targetUrl}`);
-  }
-  if (err instanceof Error) {
-    parts.push(`error: ${err.name}: ${err.message}`);
-    const cause: any = (err as any).cause;
-    if (cause) {
-      if (cause instanceof Error) {
-        parts.push(`cause: ${cause.name}: ${cause.message}`);
-        if ((cause as any).code) parts.push(`code: ${(cause as any).code}`);
-        if ((cause as any).syscall) parts.push(`syscall: ${(cause as any).syscall}`);
-        if ((cause as any).hostname) parts.push(`hostname: ${(cause as any).hostname}`);
-      } else if (typeof cause === 'object' && cause !== null) {
-        if ((cause as any).code) parts.push(`code: ${(cause as any).code}`);
-        if ((cause as any).message) parts.push(`cause: ${(cause as any).message}`);
-        else parts.push(`cause: ${JSON.stringify(cause)}`);
-        if ((cause as any).syscall) parts.push(`syscall: ${(cause as any).syscall}`);
-        if ((cause as any).hostname) parts.push(`hostname: ${(cause as any).hostname}`);
-      } else {
-        parts.push(`cause: ${String(cause)}`);
-      }
-    }
-  } else {
-    parts.push(`error: ${String(err)}`);
-  }
-  return parts.join(' | ');
-}
-
 export function getCloudDbStatus(): CloudDbStatus {
   const creds = getActiveCloudCredentials();
   const dbCfg = getDbCloudConfig();
@@ -144,27 +113,16 @@ async function cloudFetch(
   init?: RequestInit & { timeoutMs?: number },
 ): Promise<Response> {
   const base = url.replace(/\/+$/, '');
-  const targetUrl = `${base}${pathSuffix}`;
-  try {
-    const res = await fetch(targetUrl, {
-      ...init,
-      headers: {
-        Authorization: `Bearer ${secret}`,
-        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(init?.headers || {}),
-      },
-      signal: AbortSignal.timeout(init?.timeoutMs ?? 15_000),
-    });
-    return res;
-  } catch (err: unknown) {
-    const details = formatNetworkError(err, targetUrl);
-    const enriched = new Error(`cloudFetch failed: ${details}`);
-    (enriched as any).cause = err;
-    if (err instanceof Error && err.stack) {
-      enriched.stack = `${enriched.stack}\nCaused by: ${err.stack}`;
-    }
-    throw enriched;
-  }
+  const res = await fetch(`${base}${pathSuffix}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers || {}),
+    },
+    signal: AbortSignal.timeout(init?.timeoutMs ?? 15_000),
+  });
+  return res;
 }
 
 function enqueueCloudMutation(label: string, fn: (url: string, secret: string) => Promise<void>): void {
@@ -180,12 +138,9 @@ function enqueueCloudMutation(label: string, fn: (url: string, secret: string) =
       runtimeLastSyncAt = new Date().toISOString();
     })
     .catch((err) => {
-      const details = formatNetworkError(err);
-      runtimeLastError = `${label}: ${details}`;
-      console.warn(`[cloudDb] ${label} mutation failed: ${details}`);
-      if (err instanceof Error && err.stack) {
-        console.warn(`[cloudDb] ${label} stack:\n${err.stack}`);
-      }
+      const msg = err instanceof Error ? err.message : String(err);
+      runtimeLastError = `${label}: ${msg}`;
+      console.warn(`[cloudDb] ${runtimeLastError}`);
     });
 }
 
@@ -344,13 +299,9 @@ export async function syncFromCloudDb(options?: {
       }
       return true;
     } catch (err) {
-      const targetUrl = `${creds.url}/db/bootstrap`;
-      const details = formatNetworkError(err, targetUrl);
-      runtimeLastError = details;
-      console.warn(`[cloudDb] Pull failed: ${details}`);
-      if (err instanceof Error && err.stack) {
-        console.warn(`[cloudDb] Pull stack:\n${err.stack}`);
-      }
+      const msg = err instanceof Error ? err.message : String(err);
+      runtimeLastError = msg;
+      console.warn('[cloudDb] Pull failed:', msg);
       return false;
     } finally {
       activePullPromise = null;
@@ -374,20 +325,9 @@ export async function connectAndSyncCloudDb(
   }
 
   // 1. Check /health and verify D1 binding exists
-  const healthUrl = `${cleanUrl}/health`;
-  let healthRes: Response;
-  try {
-    healthRes = await fetch(healthUrl, {
-      signal: AbortSignal.timeout(10_000),
-    });
-  } catch (err) {
-    const details = formatNetworkError(err, healthUrl);
-    console.error(`[cloudDb] Health check failed: ${details}`);
-    if (err instanceof Error && err.stack) {
-      console.error(`[cloudDb] Health check stack:\n${err.stack}`);
-    }
-    throw new Error(`Cloudflare Worker недоступен (${healthUrl}): ${details}`);
-  }
+  const healthRes = await fetch(`${cleanUrl}/health`, {
+    signal: AbortSignal.timeout(10_000),
+  });
   if (!healthRes.ok) {
     throw new Error(`Cloudflare Worker недоступен (HTTP ${healthRes.status}).`);
   }
@@ -467,9 +407,8 @@ export async function ensureCloudTelegramWebhook(botToken: string): Promise<void
   if (!creds.url || !creds.secret || !botToken.trim()) return;
 
   const expectedUrl = `${creds.url.replace(/\/+$/, '')}/webhook`;
-  const getWebhookInfoUrl = `https://api.telegram.org/bot${botToken.trim()}/getWebhookInfo`;
   try {
-    const infoRes = await fetch(getWebhookInfoUrl, {
+    const infoRes = await fetch(`https://api.telegram.org/bot${botToken.trim()}/getWebhookInfo`, {
       signal: AbortSignal.timeout(8_000),
     });
     if (infoRes.ok) {
@@ -491,8 +430,8 @@ export async function ensureCloudTelegramWebhook(botToken: string): Promise<void
       method: 'POST',
       timeoutMs: 10_000,
     });
-  } catch (err) {
-    console.warn(`[cloudDb] Webhook setup probe error: ${formatNetworkError(err, getWebhookInfoUrl)}`);
+  } catch {
+    // non-fatal
   }
 }
 
@@ -504,7 +443,6 @@ export async function resolveCloudForward(
   if (!creds.url || !creds.secret) return null;
 
   const deadline = Date.now() + 25_000;
-  const forwardUrl = `${creds.url}/forward?channelId=${encodeURIComponent(channelId)}&messageId=${encodeURIComponent(String(channelMsgId))}`;
   while (Date.now() < deadline) {
     try {
       const res = await cloudFetch(
@@ -529,8 +467,8 @@ export async function resolveCloudForward(
           };
         }
       }
-    } catch (err) {
-      console.warn(`[cloudDb] resolveCloudForward attempt error: ${formatNetworkError(err, forwardUrl)}`);
+    } catch {
+      // retry until deadline
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
@@ -554,7 +492,6 @@ export async function acquireCloudPollLock(params?: {
     return { acquired: true };
   }
 
-  const lockUrl = `${creds.url}/db/lock/acquire`;
   try {
     const res = await cloudFetch(creds.url, creds.secret, '/db/lock/acquire', {
       method: 'POST',
@@ -583,8 +520,7 @@ export async function acquireCloudPollLock(params?: {
       holder: data.holder,
       expiresAt: data.expiresAt,
     };
-  } catch (err) {
-    console.warn(`[cloudDb] acquireCloudPollLock network error: ${formatNetworkError(err, lockUrl)}`);
+  } catch {
     return { acquired: true };
   }
 }
@@ -594,14 +530,13 @@ export async function releaseCloudPollLock(lockId?: string): Promise<void> {
   const creds = getActiveCloudCredentials();
   if (!creds.url || !creds.secret) return;
 
-  const releaseUrl = `${creds.url}/db/lock/release`;
   try {
     await cloudFetch(creds.url, creds.secret, '/db/lock/release', {
       method: 'POST',
       body: JSON.stringify({ lockId }),
       timeoutMs: 8_000,
     });
-  } catch (err) {
-    console.warn(`[cloudDb] releaseCloudPollLock network error: ${formatNetworkError(err, releaseUrl)}`);
+  } catch {
+    // non-fatal
   }
 }
