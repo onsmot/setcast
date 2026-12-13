@@ -167,9 +167,13 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('[gh-worker] Fatal failure:', formatNetworkError(err));
+  console.error('[gh-worker] Fatal error:', formatNetworkError(err));
   if (err instanceof Error && err.stack) {
-    console.error('[gh-worker] Full stack:\n', err.stack);
+    console.error(err.stack);
+    if ((err as any).cause instanceof Error && (err as any).cause.stack) {
+      console.error('Caused by:', (err as any).cause.stack);
+    }
   }
   process.exit(1);
 });
+;
