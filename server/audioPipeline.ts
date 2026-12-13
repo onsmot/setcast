@@ -25,6 +25,9 @@ const ALLOWED_MEDIA_HOSTS = [
   'youtu.be',
   'hearthis.at',
   'www.hearthis.at',
+  'app.hearthis.at',
+  'api-v2.hearthis.at',
+  'hearthis.app',
   'mixcloud.com',
   'www.mixcloud.com',
 ];
@@ -411,6 +414,316 @@ export async function prepareArtworkFiles(
   }
 }
 
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+function decodeHtmlAttr(val: string): string {
+  return val
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .trim();
+}
+
+function isSafeExternalHttpUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (isPrivateIpOrLoopback(parsed.hostname)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function extractHearThisAttributesFromHtml(html: string): {
+  streamUrl?: string;
+  detailPath?: string;
+  trackId?: string;
+} {
+  const srcMatch = html.match(/data-src="([^"]+)"/i);
+  const detailMatch = html.match(/data-detail="([^"]+)"/i);
+  const idMatch = html.match(/data-(?:trackid|id)="(\d+)"/i);
+
+  const rawSrc = srcMatch?.[1] ? decodeHtmlAttr(srcMatch[1]) : undefined;
+  const streamUrl =
+    rawSrc && !rawSrc.includes('preview.hearthis.at') ? isSafeExternalHttpUrl(rawSrc) || undefined : undefined;
+  const detailPath = detailMatch?.[1] ? decodeHtmlAttr(detailMatch[1]) : undefined;
+  const trackId = idMatch?.[1] || undefined;
+
+  return { streamUrl, detailPath, trackId };
+}
+
+async function fetchHearThisEmbedInfo(embedUrl: string): Promise<{
+  streamUrl?: string;
+  detailPath?: string;
+}> {
+  const safeUrl = isSafeExternalHttpUrl(embedUrl);
+  if (!safeUrl) return {};
+  const res = await fetch(safeUrl, {
+    headers: {
+      'User-Agent': BROWSER_USER_AGENT,
+      Referer: 'https://hearthis.at/',
+      Accept: 'text/html,application/xhtml+xml',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) return {};
+  const html = await res.text();
+  const parsed = extractHearThisAttributesFromHtml(html);
+  return {
+    streamUrl: parsed.streamUrl,
+    detailPath: parsed.detailPath,
+  };
+}
+
+async function fetchHearThisApiInfo(artistSlugPath: string): Promise<{
+  streamUrls: string[];
+  permalinkUrl?: string;
+  trackId?: string;
+}> {
+  const cleanPath = artistSlugPath.replace(/^\/+|\/+$/g, '');
+  if (!cleanPath || cleanPath.split('/').length < 2) {
+    return { streamUrls: [] };
+  }
+  const apiUrl = `https://api-v2.hearthis.at/${cleanPath}/`;
+  const res = await fetch(apiUrl, {
+    headers: {
+      'User-Agent': BROWSER_USER_AGENT,
+      Accept: 'application/json',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) return { streamUrls: [] };
+  const text = await res.text();
+  if (!text || text.trimStart().startsWith('<')) return { streamUrls: [] };
+
+  let json: Record<string, unknown>;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return { streamUrls: [] };
+  }
+
+  const streamUrls: string[] = [];
+  const pushIfValid = (val: unknown) => {
+    if (typeof val !== 'string' || !val.trim()) return;
+    const safe = isSafeExternalHttpUrl(val.trim());
+    if (safe && !safe.includes('preview.hearthis.at') && !streamUrls.includes(safe)) {
+      streamUrls.push(safe);
+    }
+  };
+
+  if (json.downloadable === '1' || json.downloadable === 1 || json.downloadable === true) {
+    pushIfValid(json.download_url);
+  }
+  pushIfValid(json.stream_url);
+  pushIfValid(json.download_url);
+
+  const permalinkUrl =
+    typeof json.permalink_url === 'string' ? isSafeExternalHttpUrl(json.permalink_url) || undefined : undefined;
+  const trackId =
+    typeof json.id === 'string' || typeof json.id === 'number' ? String(json.id) : undefined;
+
+  return { streamUrls, permalinkUrl, trackId };
+}
+
+async function resolveHearThisAudioCandidates(rawUrl: string): Promise<{
+  streamUrls: string[];
+  canonicalPageUrl?: string;
+}> {
+  const streamUrls: string[] = [];
+  let canonicalPageUrl: string | undefined;
+  let detailPath: string | undefined;
+
+  const pushUnique = (u?: string) => {
+    if (!u) return;
+    const safe = isSafeExternalHttpUrl(u);
+    if (safe && !safe.includes('preview.hearthis.at') && !streamUrls.includes(safe)) {
+      streamUrls.push(safe);
+    }
+  };
+
+  const embedMatch = rawUrl.match(/hearthis\.at\/embed\/(\d+)/i);
+  if (embedMatch) {
+    const embedId = embedMatch[1];
+    const primaryEmbed: { streamUrl?: string; detailPath?: string } = await fetchHearThisEmbedInfo(
+      `https://app.hearthis.at/embed/${embedId}/transparent_black/`,
+    ).catch(() => ({}));
+    pushUnique(primaryEmbed.streamUrl);
+    if (primaryEmbed.detailPath) {
+      detailPath = primaryEmbed.detailPath;
+    }
+
+    if (!primaryEmbed.streamUrl && !rawUrl.includes('app.hearthis.at/embed/')) {
+      const altEmbed: { streamUrl?: string; detailPath?: string } = await fetchHearThisEmbedInfo(rawUrl).catch(
+        () => ({}),
+      );
+      pushUnique(altEmbed.streamUrl);
+      if (!detailPath && altEmbed.detailPath) {
+        detailPath = altEmbed.detailPath;
+      }
+    }
+  } else {
+    try {
+      const parsed = new URL(rawUrl);
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      const reserved = new Set(['embed', 'categories', 'feed', 'search', 'set', 'sets', '_']);
+      if (segments.length >= 2 && !reserved.has(segments[0].toLowerCase())) {
+        detailPath = `/${segments[0]}/${segments[1]}/`;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (detailPath) {
+    const normalizedPath = detailPath.startsWith('/') ? detailPath : `/${detailPath}`;
+    canonicalPageUrl = `https://hearthis.at${normalizedPath.endsWith('/') ? normalizedPath : `${normalizedPath}/`}`;
+    const apiInfo: { streamUrls: string[]; permalinkUrl?: string; trackId?: string } = await fetchHearThisApiInfo(
+      normalizedPath,
+    ).catch(() => ({ streamUrls: [] as string[] }));
+    for (const u of apiInfo.streamUrls) {
+      pushUnique(u);
+    }
+    if (apiInfo.permalinkUrl) {
+      canonicalPageUrl = apiInfo.permalinkUrl;
+    }
+    if (streamUrls.length === 0 && apiInfo.trackId) {
+      const embedFallback: { streamUrl?: string; detailPath?: string } = await fetchHearThisEmbedInfo(
+        `https://app.hearthis.at/embed/${apiInfo.trackId}/transparent_black/`,
+      ).catch(() => ({}));
+      pushUnique(embedFallback.streamUrl);
+    }
+  }
+
+  if (streamUrls.length === 0 && !embedMatch) {
+    try {
+      const pageRes = await fetch(rawUrl, {
+        headers: { 'User-Agent': BROWSER_USER_AGENT },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (pageRes.ok) {
+        const html = await pageRes.text();
+        const attrs = extractHearThisAttributesFromHtml(html);
+        pushUnique(attrs.streamUrl);
+        if (streamUrls.length === 0 && attrs.trackId) {
+          const embedFallback: { streamUrl?: string; detailPath?: string } = await fetchHearThisEmbedInfo(
+            `https://app.hearthis.at/embed/${attrs.trackId}/transparent_black/`,
+          ).catch(() => ({}));
+          pushUnique(embedFallback.streamUrl);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { streamUrls, canonicalPageUrl };
+}
+
+async function downloadDirectAudioStream(params: {
+  streamUrl: string;
+  destPath: string;
+  label: string;
+  timeoutMs: number;
+  onStage?: (stage: 'downloading' | 'transcoding', text: string) => void;
+}): Promise<void> {
+  const safeUrl = isSafeExternalHttpUrl(params.streamUrl);
+  if (!safeUrl) {
+    throw new Error('Недопустимый URL аудиопотока');
+  }
+
+  const res = await fetch(safeUrl, {
+    headers: {
+      'User-Agent': BROWSER_USER_AGENT,
+      Referer: 'https://hearthis.at/',
+      Accept: 'audio/*,*/*;q=0.8',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(params.timeoutMs),
+  });
+
+  if (!res.ok || !res.body) {
+    throw new Error(`HTTP ${res.status} при скачивании аудиопотока`);
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/json')) {
+    throw new Error(`Сервер вернул ${contentType} вместо аудиофайла`);
+  }
+
+  const totalBytes = Number.parseInt(res.headers.get('content-length') || '', 10);
+  const reader = res.body.getReader();
+  const writeStream = fs.createWriteStream(params.destPath);
+
+  let receivedBytes = 0;
+  let checkedFirstChunk = false;
+  let lastReport = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.length === 0) continue;
+
+      if (!checkedFirstChunk) {
+        checkedFirstChunk = true;
+        const headText = Buffer.from(value.slice(0, 64)).toString('utf8').trimStart().toLowerCase();
+        if (headText.startsWith('<!doctype') || headText.startsWith('<html')) {
+          throw new Error('Вместо аудиопотока получена HTML-страница');
+        }
+      }
+
+      receivedBytes += value.length;
+      if (!writeStream.write(value)) {
+        await new Promise<void>((resolve, reject) => {
+          const onDrain = () => {
+            writeStream.off('error', onErr);
+            resolve();
+          };
+          const onErr = (err: Error) => {
+            writeStream.off('drain', onDrain);
+            reject(err);
+          };
+          writeStream.once('drain', onDrain);
+          writeStream.once('error', onErr);
+        });
+      }
+
+      const now = Date.now();
+      if (now - lastReport > 700) {
+        lastReport = now;
+        const mb = (receivedBytes / (1024 * 1024)).toFixed(1);
+        if (Number.isFinite(totalBytes) && totalBytes > 0) {
+          const pct = Math.min(99, Math.round((receivedBytes / totalBytes) * 100));
+          const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+          params.onStage?.('downloading', `Загрузка с ${params.label}: ${pct}% (${mb} / ${totalMb} МБ)`);
+        } else {
+          params.onStage?.('downloading', `Загрузка с ${params.label}: ${mb} МБ`);
+        }
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      writeStream.end(() => resolve());
+      writeStream.on('error', reject);
+    });
+  } catch (err) {
+    writeStream.destroy();
+    throw err;
+  }
+
+  if (!fs.existsSync(params.destPath) || fs.statSync(params.destPath).size < 64 * 1024) {
+    throw new Error('Скачанный аудиофайл слишком мал или повреждён');
+  }
+}
+
 export interface PreparedAudioResult {
   audioPaths: string[];
   coverHqPath?: string;
@@ -460,11 +773,51 @@ export async function downloadAndPrepareAudio(params: {
         params.onStage?.('downloading', `Подключение к ${source.label}${attempt > 1 ? ' (повтор)' : ''}...`);
         const outTemplate = resolveSafeDownloadPath(`${safeId}_src.%(ext)s`);
 
+        const isHearThisSource =
+          source.platform === 'hearthis' ||
+          safeMediaUrl.includes('hearthis.at') ||
+          safeMediaUrl.includes('hearthis.app');
+
+        let ytDlpTargetUrl = safeMediaUrl;
+        if (isHearThisSource) {
+          const resolved = await resolveHearThisAudioCandidates(safeMediaUrl);
+          if (resolved.canonicalPageUrl) {
+            ytDlpTargetUrl = resolved.canonicalPageUrl;
+          }
+          for (const streamUrl of resolved.streamUrls) {
+            const directPath = resolveSafeDownloadPath(`${safeId}_src.mp3`);
+            try {
+              await downloadDirectAudioStream({
+                streamUrl,
+                destPath: directPath,
+                label: source.label,
+                timeoutMs: params.allowLargeMtproto ? 15 * 60 * 1000 : 5 * 60 * 1000,
+                onStage: params.onStage,
+              });
+              downloadedRawPath = directPath;
+              usedPlatform = 'hearthis';
+              break;
+            } catch (directErr) {
+              lastErr = directErr instanceof Error ? directErr.message : String(directErr);
+              if (fs.existsSync(directPath)) {
+                try {
+                  fs.unlinkSync(directPath);
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+          if (downloadedRawPath) {
+            break;
+          }
+        }
+
         let lastPctReport = 0;
         const isYouTubeSource =
           source.platform === 'youtube' ||
-          safeMediaUrl.includes('youtube.com') ||
-          safeMediaUrl.includes('youtu.be');
+          ytDlpTargetUrl.includes('youtube.com') ||
+          ytDlpTargetUrl.includes('youtu.be');
         const ytCookiesPath = isYouTubeSource ? getYouTubeCookiesPath() : undefined;
         const ytDlpArgs = [
           '--no-playlist',
@@ -484,7 +837,7 @@ export async function downloadAndPrepareAudio(params: {
           params.allowLargeMtproto ? 'bestaudio/best' : 'bestaudio[abr<=128]/bestaudio/best',
           '-o',
           outTemplate,
-          safeMediaUrl,
+          ytDlpTargetUrl,
         ];
 
         await runCommand(
