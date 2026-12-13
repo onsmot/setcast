@@ -402,6 +402,34 @@ export function disconnectCloudDb(): CloudDbStatus {
   return getCloudDbStatus();
 }
 
+export async function ensureCloudTelegramWebhook(botToken: string): Promise<void> {
+  const creds = getActiveCloudCredentials();
+  if (!creds.url || !creds.secret || !botToken.trim()) return;
+
+  const expectedUrl = `${creds.url.replace(/\/+$/, '')}/webhook`;
+  try {
+    const infoRes = await fetch(`https://api.telegram.org/bot${botToken.trim()}/getWebhookInfo`, {
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (infoRes.ok) {
+      const infoJson = (await infoRes.json()) as {
+        ok?: boolean;
+        result?: { url?: string };
+      };
+      if (infoJson.ok && infoJson.result?.url === expectedUrl) {
+        return;
+      }
+    }
+
+    await cloudFetch(creds.url, creds.secret, '/setup-webhook', {
+      method: 'POST',
+      timeoutMs: 10_000,
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
 export async function resolveCloudForward(
   channelId: string,
   channelMsgId: number,
@@ -409,7 +437,7 @@ export async function resolveCloudForward(
   const creds = getActiveCloudCredentials();
   if (!creds.url || !creds.secret) return null;
 
-  const deadline = Date.now() + 12_000;
+  const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
     try {
       const res = await cloudFetch(
@@ -434,7 +462,7 @@ export async function resolveCloudForward(
     } catch {
       // retry until deadline
     }
-    await new Promise((r) => setTimeout(r, 1200));
+    await new Promise((r) => setTimeout(r, 1000));
   }
   return null;
 }

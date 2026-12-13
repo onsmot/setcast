@@ -813,6 +813,20 @@ export default {
           .bind(JSON.stringify(meta))
           .run();
 
+        // Ensure Telegram sends is_automatic_forward updates to this Worker so comments without timecodes attach to channel posts
+        let webhookOk = false;
+        try {
+          const webhookUrl = `${url.origin}/webhook`;
+          await telegramApi(token, 'setWebhook', {
+            url: webhookUrl,
+            ...(env.TELEGRAM_WEBHOOK_SECRET ? { secret_token: env.TELEGRAM_WEBHOOK_SECRET } : {}),
+            allowed_updates: ['message'],
+          });
+          webhookOk = true;
+        } catch {
+          webhookOk = false;
+        }
+
         return jsonResponse({
           config: {
             configured: true,
@@ -823,6 +837,7 @@ export default {
           verified: {
             botUsername: meta.botUsername,
             channelTitle: meta.channelTitle,
+            webhookRegistered: webhookOk,
           },
         });
       }
@@ -1063,10 +1078,27 @@ export default {
                 messageIds: [audioMessageId],
               };
             } else if (body.targetPlacement === 'messages' && linkedChatId) {
+              const anchorMsgId = audioMessageId || photoMessageId || record.telegramMessageId;
+              let resolvedReplyId: number | undefined;
+              let resolvedChatId = linkedChatId;
+              if (anchorMsgId && env.DB) {
+                const fwdKey = `fwd:${normalizeChatIdKey(numericChannelId)}:${anchorMsgId}`;
+                const fwdRow = await env.DB.prepare(
+                  'SELECT discussion_chat_id, discussion_message_id FROM telegram_forwards WHERE forward_key = ?',
+                )
+                  .bind(fwdKey)
+                  .first<{ discussion_chat_id: number; discussion_message_id: number }>()
+                  .catch(() => null);
+                if (fwdRow) {
+                  resolvedChatId = String(fwdRow.discussion_chat_id);
+                  resolvedReplyId = fwdRow.discussion_message_id;
+                }
+              }
               tracklistTarget = {
-                chatId: linkedChatId,
+                chatId: resolvedChatId,
                 placement: 'messages',
                 messageIds: [],
+                replyToMessageId: resolvedReplyId,
               };
             } else if (record.telegramMessageId && updateHeader && !tracklistHtml) {
               await safeEditCaptionWorker(token, numericChannelId, record.telegramMessageId, headerHtml);
@@ -1733,27 +1765,23 @@ export default {
         if (originChatId && originMsgId) {
           const fwdKey = `fwd:${normalizeChatIdKey(originChatId)}:${originMsgId}`;
           const nowMs = Date.now();
-          ctx.waitUntil(
-            (async () => {
-              if (env.DB) {
-                await ensureD1Schema(env.DB);
-                await env.DB.batch([
-                  env.DB.prepare(
-                    'INSERT OR REPLACE INTO telegram_forwards (forward_key, discussion_chat_id, discussion_message_id, created_at) VALUES (?, ?, ?, ?)',
-                  ).bind(fwdKey, chatId, msg.message_id, nowMs),
-                  env.DB.prepare('DELETE FROM telegram_forwards WHERE created_at < ?').bind(
-                    nowMs - 60 * 60 * 1000,
-                  ),
-                ]);
-              } else if (env.SETCAST_KV) {
-                await env.SETCAST_KV.put(
-                  fwdKey,
-                  JSON.stringify({ discussionChatId: chatId, discussionMessageId: msg.message_id }),
-                  { expirationTtl: 3600 },
-                );
-              }
-            })(),
-          );
+          if (env.DB) {
+            await ensureD1Schema(env.DB);
+            await env.DB.batch([
+              env.DB.prepare(
+                'INSERT OR REPLACE INTO telegram_forwards (forward_key, discussion_chat_id, discussion_message_id, created_at) VALUES (?, ?, ?, ?)',
+              ).bind(fwdKey, chatId, msg.message_id, nowMs),
+              env.DB.prepare('DELETE FROM telegram_forwards WHERE created_at < ?').bind(
+                nowMs - 7 * 24 * 60 * 60 * 1000,
+              ),
+            ]);
+          } else if (env.SETCAST_KV) {
+            await env.SETCAST_KV.put(
+              fwdKey,
+              JSON.stringify({ discussionChatId: chatId, discussionMessageId: msg.message_id }),
+              { expirationTtl: 7 * 24 * 3600 },
+            );
+          }
         }
         return jsonResponse({ ok: true });
       }

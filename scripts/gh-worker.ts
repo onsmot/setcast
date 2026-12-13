@@ -1,5 +1,10 @@
 import 'dotenv/config';
-import { flushCloudWrites, getCloudDbStatus, syncFromCloudDb } from '../server/cloudDb.ts';
+import {
+  ensureCloudTelegramWebhook,
+  flushCloudWrites,
+  getCloudDbStatus,
+  syncFromCloudDb,
+} from '../server/cloudDb.ts';
 import { saveDbAutoPollState } from '../server/db.ts';
 import {
   enqueuePublishJob,
@@ -54,6 +59,7 @@ async function main(): Promise<void> {
       );
     }
     failOrphanedActiveJobsFromDb();
+    await ensureCloudTelegramWebhook(token);
   }
 
   try {

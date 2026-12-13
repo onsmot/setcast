@@ -889,7 +889,7 @@ export async function publishToTelegram(params: {
       );
       let commented = false;
       if (linkedChatId) {
-        const forwarded = await waitForForward(commentAnchorId, 12000);
+        const forwarded = await waitForForward(commentAnchorId, 20000);
         if (forwarded) {
           try {
             const sentIds: number[] = [];
@@ -913,6 +913,10 @@ export async function publishToTelegram(params: {
           } catch {
             commented = false;
           }
+        } else {
+          console.warn(
+            `[telegram] Авто-форвард поста ${commentAnchorId} в группу обсуждений (${linkedChatId}) не получен — проверяю прямую отправку. Убедитесь, что бот добавлен администратором в группу обсуждений канала и webhook настроен.`,
+          );
         }
 
         // If waiter timed out but linkedChatId is present, post directly to the discussion group
@@ -934,20 +938,25 @@ export async function publishToTelegram(params: {
               placement: 'messages',
               messageIds: sentIds,
             };
-          } catch {
+          } catch (groupErr) {
+            console.warn(
+              `[telegram] Не удалось отправить треклист в группу обсуждений (${linkedChatId}): ${groupErr instanceof Error ? groupErr.message : String(groupErr)}`,
+            );
             commented = false;
           }
         }
       }
 
-      // If channel has no discussion group at all, fall back to audio caption (never 3rd message in channel)
+      // If channel has no discussion group (or bot has no permission there), fall back to audio caption
       if (!commented && firstAudioMsgId) {
-        if (tracklistHtml.length <= 1024) {
+        const fallbackCaption =
+          tracklistHtml.length <= 1024 ? tracklistHtml : compactTracksText(tracklistHtml, 1010).compactedText;
+        if (fallbackCaption.length <= 1024) {
           try {
             await telegramRequest(params.token, 'editMessageCaption', {
               chat_id: numericChannelId,
               message_id: firstAudioMsgId,
-              caption: tracklistHtml,
+              caption: fallbackCaption,
               parse_mode: 'HTML',
             });
             commented = true;
