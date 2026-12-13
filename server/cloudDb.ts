@@ -466,3 +466,66 @@ export async function resolveCloudForward(
   }
   return null;
 }
+
+export async function acquireCloudPollLock(params?: {
+  owner?: string;
+  ttlMs?: number;
+}): Promise<{
+  acquired: boolean;
+  lockId?: string;
+  holder?: string;
+  expiresAt?: string;
+}> {
+  const creds = getActiveCloudCredentials();
+  if (!creds.url || !creds.secret) {
+    return { acquired: true };
+  }
+
+  try {
+    const res = await cloudFetch(creds.url, creds.secret, '/db/lock/acquire', {
+      method: 'POST',
+      body: JSON.stringify({
+        owner: params?.owner || `gh-worker-${process.env.GITHUB_RUN_ID || process.pid}`,
+        ttlMs: params?.ttlMs ?? 20 * 60 * 1000,
+      }),
+      timeoutMs: 10_000,
+    });
+    if (res.status === 404) {
+      // Older Worker without /db/lock/* routes — allow execution smoothly
+      return { acquired: true };
+    }
+    if (!res.ok) {
+      return { acquired: true };
+    }
+    const data = (await res.json()) as {
+      acquired?: boolean;
+      lockId?: string;
+      holder?: string;
+      expiresAt?: string;
+    };
+    return {
+      acquired: data.acquired !== false,
+      lockId: data.lockId,
+      holder: data.holder,
+      expiresAt: data.expiresAt,
+    };
+  } catch {
+    return { acquired: true };
+  }
+}
+
+export async function releaseCloudPollLock(lockId?: string): Promise<void> {
+  if (!lockId) return;
+  const creds = getActiveCloudCredentials();
+  if (!creds.url || !creds.secret) return;
+
+  try {
+    await cloudFetch(creds.url, creds.secret, '/db/lock/release', {
+      method: 'POST',
+      body: JSON.stringify({ lockId }),
+      timeoutMs: 8_000,
+    });
+  } catch {
+    // non-fatal
+  }
+}

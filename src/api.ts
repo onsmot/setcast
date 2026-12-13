@@ -151,14 +151,109 @@ function normalizeCloudUrl(raw: string): string {
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
 }
 
+export interface ValidatedClientConfig {
+  url: string;
+  secret: string;
+  gh: StoredGitHubConfig;
+}
+
+export function validateClientConfig(requirements?: {
+  cloud?: boolean;
+  github?: boolean;
+  urlOverride?: string;
+  secretOverride?: string;
+}): ValidatedClientConfig {
+  const requireCloud = requirements?.cloud !== false;
+  const requireGithub = requirements?.github === true;
+
+  const stored = readStoredCloudConfig();
+  const rawUrl = (requirements?.urlOverride ?? stored?.url ?? '').trim();
+  const secret = (requirements?.secretOverride ?? stored?.secret ?? '').trim();
+  const url = rawUrl ? normalizeCloudUrl(rawUrl) : '';
+
+  if (requireCloud) {
+    if (!url) {
+      throw new Error(
+        'Не указан URL Cloudflare Worker. Откройте «Настройки бота» и подключите Worker + D1.',
+      );
+    }
+    if (!secret) {
+      throw new Error(
+        'Не задан STATE_SECRET для Cloudflare Worker. Укажите ключ доступа во вкладке «Настройки бота».',
+      );
+    }
+  }
+
+  const gh = readStoredGitHubConfig();
+  if (requireGithub) {
+    const repo = normalizeGitHubRepoClient(gh.repo);
+    if (!repo || !repo.includes('/')) {
+      throw new Error(
+        'Некорректный формат GitHub репозитория. Укажите owner/repo (например onsmot/setcast).',
+      );
+    }
+    if (!gh.pat && (!url || !secret)) {
+      throw new Error(
+        'Нет способа запуска GitHub Actions: укажите GitHub PAT или подключите Cloudflare Worker с секретом GH_PAT.',
+      );
+    }
+  }
+
+  return { url, secret, gh };
+}
+
+function formatLocalProxyError(status: number, rawError?: string): string {
+  if (status === 429) {
+    return (
+      rawError ||
+      '1001Tracklists временно ограничил запросы (HTTP 429). Подождите 10–15 секунд или подключите прокси в «Настройках бота».'
+    );
+  }
+  if (status === 503 || status === 502) {
+    return (
+      rawError ||
+      `1001Tracklists вернул HTTP ${status} (защита/временная недоступность). Повторите попытку или проверьте прокси.`
+    );
+  }
+  if (status >= 500) {
+    return rawError || `Ошибка локального прокси 1001TL (HTTP ${status}).`;
+  }
+  return rawError || `Ошибка запроса (HTTP ${status}).`;
+}
+
+function formatCloudflareError(status: number, rawError?: string): string {
+  if (status === 401 || status === 403) {
+    return rawError || 'Неверный STATE_SECRET для Cloudflare Worker (HTTP 401/403).';
+  }
+  if (status === 404) {
+    return (
+      rawError ||
+      'Эндпоинт не найден в Cloudflare Worker (HTTP 404). Обновите код cloudflare/worker.ts и нажмите Deploy.'
+    );
+  }
+  if (status === 409) {
+    return rawError || 'Операция заблокирована параллельным процессом в D1 (HTTP 409).';
+  }
+  if (status >= 500) {
+    return rawError || `Ошибка Cloudflare Worker / D1 (HTTP ${status}).`;
+  }
+  return rawError || `Cloudflare Worker HTTP ${status}`;
+}
+
 async function requestLocalJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers || {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers || {}),
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Локальный прокси 1001TL недоступен: ${msg}`);
+  }
   const text = await res.text();
   let data: (T & { error?: string }) | null = null;
   try {
@@ -167,11 +262,11 @@ async function requestLocalJson<T>(url: string, init?: RequestInit): Promise<T> 
     throw new Error(
       res.ok
         ? 'Сервер временно вернул некорректный ответ. Нажмите «Повторить загрузку».'
-        : `Локальный прокси 1001TL недоступен (HTTP ${res.status}).`,
+        : formatLocalProxyError(res.status),
     );
   }
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+    throw new Error(formatLocalProxyError(res.status, data?.error));
   }
   return data;
 }
@@ -180,13 +275,11 @@ async function workerFetch<T>(
   pathSuffix: string,
   init?: RequestInit & { urlOverride?: string; secretOverride?: string },
 ): Promise<T> {
-  const stored = readStoredCloudConfig();
-  const baseUrl = (init?.urlOverride || stored?.url || '').replace(/\/+$/, '');
-  const secret = init?.secretOverride ?? stored?.secret ?? '';
-
-  if (!baseUrl || !secret) {
-    throw new Error('Подключите Cloudflare Worker (URL и STATE_SECRET) во вкладке «Настройки бота».');
-  }
+  const { url: baseUrl, secret } = validateClientConfig({
+    cloud: true,
+    urlOverride: init?.urlOverride,
+    secretOverride: init?.secretOverride,
+  });
 
   let res: Response;
   try {
@@ -201,7 +294,7 @@ async function workerFetch<T>(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `Не удалось напрямую подключиться к Cloudflare Worker (${baseUrl}): ${msg}. Проверьте URL и обновите cloudflare/worker.ts с поддержкой CORS.`,
+      `Нет связи с Cloudflare Worker (${baseUrl}): ${msg}. Проверьте URL и CORS в cloudflare/worker.ts.`,
     );
   }
 
@@ -214,7 +307,7 @@ async function workerFetch<T>(
   }
 
   if (!res.ok) {
-    throw new Error(data?.error || `Cloudflare Worker HTTP ${res.status}`);
+    throw new Error(formatCloudflareError(res.status, data?.error));
   }
   return data;
 }
@@ -519,8 +612,10 @@ async function dispatchGitHubDirect(params: {
   customAudioUrl?: string;
   job?: PublishJob;
 }): Promise<{ target: 'github' | 'cloudflare' }> {
-  const gh = readStoredGitHubConfig();
-  const cf = readStoredCloudConfig();
+  const { url: cfUrl, secret: cfSecret, gh } = validateClientConfig({
+    cloud: false,
+    github: true,
+  });
 
   if (gh.pat && gh.repo.includes('/')) {
     const repo = normalizeGitHubRepoClient(gh.repo);
@@ -534,26 +629,32 @@ async function dispatchGitHubDirect(params: {
     if (params.publishMode) inputs.publish_mode = params.publishMode;
     if (params.customAudioUrl) inputs.custom_audio_url = params.customAudioUrl;
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${gh.pat}`,
-        Accept: 'application/vnd.github+json',
-        'Content-Type': 'application/json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-      body: JSON.stringify({
-        ref: gh.branch || 'main',
-        inputs,
-      }),
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${gh.pat}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        body: JSON.stringify({
+          ref: gh.branch || 'main',
+          inputs,
+        }),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Ошибка сети при обращении к GitHub API: ${msg}`);
+    }
 
     if (!res.ok && res.status !== 204) {
       const detail = await res.text().catch(() => '');
       throw new Error(`GitHub Actions API (HTTP ${res.status}): ${detail.slice(0, 240)}`);
     }
 
-    if (params.job && cf?.url && cf?.secret) {
+    if (params.job && cfUrl && cfSecret) {
       await workerFetch(`/db/jobs/${encodeURIComponent(params.job.id)}`, {
         method: 'PUT',
         body: JSON.stringify({ job: params.job }),
@@ -564,25 +665,19 @@ async function dispatchGitHubDirect(params: {
     return { target: 'github' };
   }
 
-  if (cf?.url && cf?.secret) {
-    await workerFetch('/actions/dispatch', {
-      method: 'POST',
-      body: JSON.stringify({
-        mode: params.mode,
-        tracklist_url: params.tracklistUrl,
-        format: params.format,
-        publish_mode: params.publishMode,
-        custom_audio_url: params.customAudioUrl,
-        job: params.job,
-      }),
-    });
-    invalidateBootstrapCache();
-    return { target: 'cloudflare' };
-  }
-
-  throw new Error(
-    'Подключите Cloudflare Worker (или укажите GitHub PAT в «Настройки бота»), чтобы запускать публикацию в GitHub Actions.',
-  );
+  await workerFetch('/actions/dispatch', {
+    method: 'POST',
+    body: JSON.stringify({
+      mode: params.mode,
+      tracklist_url: params.tracklistUrl,
+      format: params.format,
+      publish_mode: params.publishMode,
+      custom_audio_url: params.customAudioUrl,
+      job: params.job,
+    }),
+  });
+  invalidateBootstrapCache();
+  return { target: 'cloudflare' };
 }
 
 function extractTracklistIdFromUrl(url: string): string {
@@ -1101,3 +1196,159 @@ export async function saveGitHubConfig(payload: {
   writeStoredGitHubConfig(next);
   return { github: getGitHubConfigStatus() };
 }
+
+export interface ContourCheckResult {
+  ok: boolean;
+  configured: boolean;
+  latencyMs: number | null;
+  detail: string;
+}
+
+export interface ThreeContoursHealth {
+  checkedAt: string;
+  proxy: ContourCheckResult;
+  cloudflare: ContourCheckResult & { d1?: boolean };
+  telegram: ContourCheckResult;
+}
+
+export async function checkThreeContoursHealth(): Promise<ThreeContoursHealth> {
+  const checkedAt = new Date().toISOString();
+  const stored = readStoredCloudConfig();
+
+  const probeProxy = async (): Promise<ContourCheckResult> => {
+    const t0 = performance.now();
+    try {
+      const res = await fetch('/api/health', { signal: AbortSignal.timeout(6000) });
+      const latencyMs = Math.round(performance.now() - t0);
+      if (!res.ok) {
+        return {
+          ok: false,
+          configured: true,
+          latencyMs,
+          detail: `Прокси вернул HTTP ${res.status}`,
+        };
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        proxy?: string | null;
+      };
+      return {
+        ok: Boolean(data.ok),
+        configured: true,
+        latencyMs,
+        detail: data.proxy ? `Активен (${data.proxy})` : 'Активен (прямое подключение)',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        configured: true,
+        latencyMs: Math.round(performance.now() - t0),
+        detail: err instanceof Error ? err.message : 'Нет ответа от /api/health',
+      };
+    }
+  };
+
+  const probeCloudflare = async (): Promise<ContourCheckResult & { d1?: boolean }> => {
+    if (!stored?.url) {
+      return {
+        ok: false,
+        configured: false,
+        d1: false,
+        latencyMs: null,
+        detail: 'URL Cloudflare Worker не указан',
+      };
+    }
+    const t0 = performance.now();
+    try {
+      const res = await fetch(`${stored.url}/health`, { signal: AbortSignal.timeout(7000) });
+      const latencyMs = Math.round(performance.now() - t0);
+      if (!res.ok) {
+        return {
+          ok: false,
+          configured: true,
+          d1: false,
+          latencyMs,
+          detail: `Worker HTTP ${res.status}`,
+        };
+      }
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; d1?: boolean };
+      const hasD1 = data.d1 === true;
+      return {
+        ok: Boolean(data.ok && hasD1),
+        configured: true,
+        d1: hasD1,
+        latencyMs,
+        detail: hasD1 ? 'Worker и база D1 активны' : 'База D1 (DB) не привязана к Worker',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        configured: true,
+        d1: false,
+        latencyMs: Math.round(performance.now() - t0),
+        detail: err instanceof Error ? err.message : 'Worker недоступен',
+      };
+    }
+  };
+
+  const probeTelegram = async (): Promise<ContourCheckResult> => {
+    if (!stored?.url || !stored?.secret) {
+      return {
+        ok: false,
+        configured: false,
+        latencyMs: null,
+        detail: 'Сначала подключите Worker и STATE_SECRET',
+      };
+    }
+    const t0 = performance.now();
+    try {
+      const res = await fetch(`${stored.url}/telegram/status`, {
+        headers: { Authorization: `Bearer ${stored.secret}` },
+        signal: AbortSignal.timeout(7000),
+      });
+      const latencyMs = Math.round(performance.now() - t0);
+      if (!res.ok) {
+        return {
+          ok: false,
+          configured: true,
+          latencyMs,
+          detail: formatCloudflareError(res.status),
+        };
+      }
+      const data = (await res.json().catch(() => ({}))) as { config?: TelegramConfigStatus };
+      const cfg = data.config;
+      if (!cfg?.configured || !cfg.channelId) {
+        return {
+          ok: false,
+          configured: false,
+          latencyMs,
+          detail: 'Бот или Telegram-канал не настроены',
+        };
+      }
+      const botLabel = cfg.botUsername ? `@${cfg.botUsername}` : 'Бот подключён';
+      const commentsLabel = cfg.linkedChatId ? 'чат обсуждений найден' : 'без чата комментариев';
+      return {
+        ok: true,
+        configured: true,
+        latencyMs,
+        detail: `${botLabel} · канал ${cfg.channelId} (${commentsLabel})`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        configured: true,
+        latencyMs: Math.round(performance.now() - t0),
+        detail: err instanceof Error ? err.message : 'Ошибка проверки Telegram',
+      };
+    }
+  };
+
+  const [proxy, cloudflare, telegram] = await Promise.all([
+    probeProxy(),
+    probeCloudflare(),
+    probeTelegram(),
+  ]);
+
+  return { checkedAt, proxy, cloudflare, telegram };
+}
+

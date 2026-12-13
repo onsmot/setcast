@@ -62,8 +62,14 @@ jobs:
           path: node_modules
           key: ${{ runner.os }}-node22-${{ hashFiles('package.json', 'bun.lock') }}
 
+      - name: Cache yt-dlp binary
+        uses: actions/cache@v4
+        with:
+          path: bin
+          key: ${{ runner.os }}-ytdlp-bin-v1
+
       - name: Install system media tools (ffmpeg)
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Install dependencies
         if: steps.cache-node-modules.outputs.cache-hit != 'true'

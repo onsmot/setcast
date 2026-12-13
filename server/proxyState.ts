@@ -31,3 +31,46 @@ export function getScraperProxyStatus(): ScraperProxyStatus {
     maskedUrl: maskProxyUrl(current),
   };
 }
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const MAX_PROXY_CACHE_ENTRIES = 80;
+const proxyResponseCache = new Map<string, CacheEntry<unknown>>();
+
+export function getProxyCache<T>(key: string): T | null {
+  const entry = proxyResponseCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    proxyResponseCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  proxyResponseCache.delete(key);
+  proxyResponseCache.set(key, entry);
+  return entry.value as T;
+}
+
+export function setProxyCache<T>(key: string, value: T, ttlMs = 150_000): void {
+  const now = Date.now();
+  for (const [k, v] of proxyResponseCache.entries()) {
+    if (now > v.expiresAt) {
+      proxyResponseCache.delete(k);
+    }
+  }
+  if (proxyResponseCache.has(key)) {
+    proxyResponseCache.delete(key);
+  }
+  while (proxyResponseCache.size >= MAX_PROXY_CACHE_ENTRIES) {
+    const oldestKey = proxyResponseCache.keys().next().value;
+    if (!oldestKey) break;
+    proxyResponseCache.delete(oldestKey);
+  }
+  proxyResponseCache.set(key, { value, expiresAt: now + ttlMs });
+}
+
+export function clearProxyCache(): void {
+  proxyResponseCache.clear();
+}

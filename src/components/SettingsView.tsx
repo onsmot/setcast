@@ -1,4 +1,6 @@
 import {
+  Activity,
+  AlertTriangle,
   CheckCircle2,
   Cloud,
   Database,
@@ -8,10 +10,13 @@ import {
   Play,
   RefreshCw,
   Save,
+  Send,
+  Server,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { checkThreeContoursHealth, type ThreeContoursHealth } from '../api.ts';
 import type {
   AppSettings,
   AudioFormat,
@@ -108,6 +113,22 @@ export function SettingsView({
   const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
   const [pollRunning, setPollRunning] = useState(false);
   const [pollFeedback, setPollFeedback] = useState<string | null>(null);
+  const [healthReport, setHealthReport] = useState<ThreeContoursHealth | null>(null);
+  const [healthChecking, setHealthChecking] = useState(false);
+
+  const runHealthDiagnostics = useCallback(async () => {
+    setHealthChecking(true);
+    try {
+      const report = await checkThreeContoursHealth();
+      setHealthReport(report);
+    } finally {
+      setHealthChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void runHealthDiagnostics();
+  }, [runHealthDiagnostics, cloudStatus.connected, telegramConfig.configured, telegramConfig.channelId]);
 
   useEffect(() => {
     setDraft(settings);
@@ -388,6 +409,101 @@ export function SettingsView({
 
   return (
     <div className="max-w-4xl space-y-6">
+      {/* 3-Contour Health Diagnostics */}
+      <div className="bg-white dark:bg-[#121721] border border-slate-200 dark:border-white/10 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Activity className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+              Состояние 3 контуров системы
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Проверка связи с локальным прокси 1001TL, Cloudflare Worker + D1 и Telegram-ботом.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void runHealthDiagnostics()}
+            disabled={healthChecking}
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-slate-200 dark:border-white/10 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/5 disabled:opacity-60 transition cursor-pointer self-start sm:self-auto"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${healthChecking ? 'animate-spin' : ''}`} />
+            {healthChecking ? 'Проверка...' : 'Проверить 3 контура'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {[
+            {
+              key: 'proxy',
+              title: '1. Прокси 1001TL',
+              icon: Server,
+              item: healthReport?.proxy,
+            },
+            {
+              key: 'cloudflare',
+              title: '2. Cloudflare + D1',
+              icon: Database,
+              item: healthReport?.cloudflare,
+            },
+            {
+              key: 'telegram',
+              title: '3. Telegram-бот',
+              icon: Send,
+              item: healthReport?.telegram,
+            },
+          ].map(({ key, title, icon: Icon, item }) => {
+            const ok = item?.ok ?? false;
+            const configured = item?.configured ?? false;
+            return (
+              <div
+                key={key}
+                className={`rounded-lg border p-3.5 space-y-1.5 ${
+                  !item
+                    ? 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-[#0B0E14]/60'
+                    : ok
+                      ? 'border-emerald-200 dark:border-emerald-500/25 bg-emerald-50/50 dark:bg-emerald-500/5'
+                      : configured
+                        ? 'border-rose-200 dark:border-rose-500/25 bg-rose-50/50 dark:bg-rose-500/5'
+                        : 'border-amber-200 dark:border-amber-500/25 bg-amber-50/50 dark:bg-amber-500/5'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    <Icon className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                    {title}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium">
+                    {!item ? (
+                      <span className="text-slate-400">...</span>
+                    ) : ok ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {item.latencyMs !== null ? `${item.latencyMs} мс` : 'OK'}
+                      </span>
+                    ) : (
+                      <span
+                        className={`inline-flex items-center gap-1 ${
+                          configured
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        {configured ? 'Ошибка' : 'Не настроен'}
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400 break-words">
+                  {item ? item.detail : 'Выполняется проверка...'}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Section 1: Direct Cloudflare Worker & D1 Connection */}
       <form
         onSubmit={(e) => void handleConnectCloud(e)}

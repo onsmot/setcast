@@ -1669,6 +1669,67 @@ export default {
         return jsonResponse({ ok: true, applied: stmts.length });
       }
 
+      // POST /db/lock/acquire — atomic distributed lock using D1 settings table (TTL default 20 min)
+      if (request.method === 'POST' && url.pathname === '/db/lock/acquire') {
+        const body = (await request.json().catch(() => ({}))) as {
+          owner?: string;
+          ttlMs?: number;
+        };
+        const nowMs = Date.now();
+        const ttlMs = Math.max(60_000, Math.min(60 * 60 * 1000, Number(body.ttlMs) || 20 * 60 * 1000));
+        const lockId = crypto.randomUUID();
+        const owner = (body.owner || 'gh-actions').trim().slice(0, 120);
+        const lockPayload = {
+          lockId,
+          owner,
+          acquiredAt: new Date(nowMs).toISOString(),
+          expiresAt: new Date(nowMs + ttlMs).toISOString(),
+          expiresAtMs: nowMs + ttlMs,
+        };
+
+        await db.batch([
+          db
+            .prepare(
+              "DELETE FROM settings WHERE key = 'worker_poll_lock' AND COALESCE(CAST(json_extract(value, '$.expiresAtMs') AS INTEGER), 0) <= ?",
+            )
+            .bind(nowMs),
+          db
+            .prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('worker_poll_lock', ?)")
+            .bind(JSON.stringify(lockPayload)),
+        ]);
+
+        const currentRow = await db
+          .prepare("SELECT value FROM settings WHERE key = 'worker_poll_lock'")
+          .first<{ value: string }>();
+        const current = parseJsonSafe<Partial<typeof lockPayload>>(currentRow?.value, {});
+        const acquired = current.lockId === lockId;
+
+        return jsonResponse({
+          acquired,
+          lockId: acquired ? lockId : undefined,
+          holder: current.owner || 'another-worker',
+          acquiredAt: current.acquiredAt,
+          expiresAt: current.expiresAt,
+        });
+      }
+
+      // POST /db/lock/release — release lock safely (only if lockId matches when provided)
+      if (request.method === 'POST' && url.pathname === '/db/lock/release') {
+        const body = (await request.json().catch(() => ({}))) as { lockId?: string };
+        const lockId = (body.lockId || '').trim();
+        if (lockId) {
+          await db
+            .prepare(
+              "DELETE FROM settings WHERE key = 'worker_poll_lock' AND json_extract(value, '$.lockId') = ?",
+            )
+            .bind(lockId)
+            .run();
+        } else {
+          await db.prepare("DELETE FROM settings WHERE key = 'worker_poll_lock'").run();
+        }
+        return jsonResponse({ ok: true, released: true });
+      }
+
       return jsonResponse({ error: 'Not found' }, 404);
     }
 

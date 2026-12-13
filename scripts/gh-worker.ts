@@ -1,8 +1,10 @@
 import 'dotenv/config';
 import {
+  acquireCloudPollLock,
   ensureCloudTelegramWebhook,
   flushCloudWrites,
   getCloudDbStatus,
+  releaseCloudPollLock,
   syncFromCloudDb,
 } from '../server/cloudDb.ts';
 import { saveDbAutoPollState } from '../server/db.ts';
@@ -60,6 +62,21 @@ async function main(): Promise<void> {
     }
     failOrphanedActiveJobsFromDb();
     await ensureCloudTelegramWebhook(token);
+  }
+
+  let pollLockId: string | undefined;
+  if (workerMode === 'poll' && cfUrl && cfSecret) {
+    const lock = await acquireCloudPollLock({
+      owner: `gh-run-${getEnv('GITHUB_RUN_ID') || Date.now()}`,
+      ttlMs: 20 * 60 * 1000,
+    });
+    if (!lock.acquired) {
+      console.log(
+        `[gh-worker] Другой экземпляр poll уже активен (holder: ${lock.holder || 'unknown'}, expiresAt: ${lock.expiresAt || 'n/a'}). Завершение без ошибки.`,
+      );
+      return;
+    }
+    pollLockId = lock.lockId;
   }
 
   try {
@@ -130,6 +147,7 @@ async function main(): Promise<void> {
     throw err;
   } finally {
     await flushCloudWrites();
+    await releaseCloudPollLock(pollLockId);
     await disconnectMtprotoClient();
   }
 }

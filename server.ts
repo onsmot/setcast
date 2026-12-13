@@ -7,7 +7,13 @@ import type {
   TracklistScrollCursor,
   TracklistSummary,
 } from './shared/types.ts';
-import { getScraperProxyStatus, setRuntimeScraperProxyUrl } from './server/proxyState.ts';
+import {
+  clearProxyCache,
+  getProxyCache,
+  getScraperProxyStatus,
+  setProxyCache,
+  setRuntimeScraperProxyUrl,
+} from './server/proxyState.ts';
 import {
   clearScraperRateLimit,
   discoverMoreTracklists,
@@ -37,27 +43,53 @@ async function startServer() {
     res.json({ genres: GENRE_OPTIONS });
   });
 
+  async function withTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransient =
+        err instanceof RateLimitError || msg.includes('429') || msg.includes('503');
+      if (!isTransient) throw err;
+      await new Promise((r) => setTimeout(r, 1500));
+      return fn();
+    }
+  }
+
   // Stateless 1001Tracklists CORS/HTML reader endpoints (all state & actions live directly in Cloudflare & GitHub)
   app.get('/api/tracklists', async (req, res) => {
     try {
       const genre = typeof req.query.genre === 'string' ? req.query.genre : '';
       const onlyAudio = req.query.onlyAudio === 'true';
+      const cacheKey = `feed:${genre}:${onlyAudio ? '1' : '0'}`;
+      const cached = getProxyCache<{
+        items: TracklistSummary[];
+        cursor: TracklistScrollCursor | null;
+        hasMore: boolean;
+      }>(cacheKey);
+      if (cached) {
+        res.json(cached);
+        return;
+      }
 
-      let items = await fetchLatestTracklists({ genreSlug: genre });
+      let items = await withTransientRetry(() => fetchLatestTracklists({ genreSlug: genre }));
       if (onlyAudio) {
         items = items.filter((i) => i.hasDownloadableSource || i.audioStatus === 'unknown');
       }
 
       const cursor = getListingScrollCursor(genre) || null;
-      res.json({
+      const payload = {
         items,
         cursor,
         hasMore: cursor ? cursor.hasMore : true,
-      });
+      };
+      setProxyCache(cacheKey, payload, 120_000);
+      res.json(payload);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Ошибка загрузки ленты 1001tracklists';
-      const status = err instanceof RateLimitError ? 429 : 502;
-      res.status(status).json({ error: message });
+      const isRateLimit = err instanceof RateLimitError || message.includes('429');
+      const status = isRateLimit ? 429 : message.includes('503') ? 503 : 502;
+      res.status(status).json({ error: message, retryable: status === 429 || status === 503 });
     }
   });
 
@@ -113,9 +145,21 @@ async function startServer() {
         res.status(400).json({ error: 'Укажите ссылку на треклист 1001tracklists.com' });
         return;
       }
+      const inspectCacheKey = `inspect:${url.trim()}`;
+      if (!forceRefresh) {
+        const cached = getProxyCache<{ details: TracklistDetails }>(inspectCacheKey);
+        if (cached) {
+          res.json(cached);
+          return;
+        }
+      }
       try {
-        const details = await fetchTracklistDetails(url, { forceRefresh });
-        res.json({ details });
+        const details = await withTransientRetry(() =>
+          fetchTracklistDetails(url, { forceRefresh }),
+        );
+        const payload = { details };
+        setProxyCache(inspectCacheKey, payload, 180_000);
+        res.json(payload);
       } catch (err) {
         if (err instanceof RateLimitError && summary && typeof summary.title === 'string') {
           const { performer, setTitle } = splitPerformerAndTitle(summary.title);
@@ -140,8 +184,9 @@ async function startServer() {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Не удалось разобрать треклист';
-      const status = err instanceof RateLimitError ? 429 : 400;
-      res.status(status).json({ error: message });
+      const isRateLimit = err instanceof RateLimitError || message.includes('429');
+      const status = isRateLimit ? 429 : message.includes('503') ? 503 : 400;
+      res.status(status).json({ error: message, retryable: status === 429 || status === 503 });
     }
   });
 
@@ -171,12 +216,14 @@ async function startServer() {
       if (!rawProxy) {
         setRuntimeScraperProxyUrl('');
         clearScraperRateLimit();
+        clearProxyCache();
         res.json({ proxy: getScraperProxyStatus(), testedCount: 0 });
         return;
       }
       const validated = validateProxyUrl(rawProxy);
       setRuntimeScraperProxyUrl(validated);
       clearScraperRateLimit();
+      clearProxyCache();
 
       const items = await fetchLatestTracklists({ genreSlug: 'trance' });
       res.json({

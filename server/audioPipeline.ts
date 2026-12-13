@@ -780,6 +780,7 @@ export async function downloadAndPrepareAudio(params: {
 
         let ytDlpTargetUrl = safeMediaUrl;
         if (isHearThisSource) {
+          console.log(`[audioPipeline] Trying direct HearThis.at stream resolution for ${safeMediaUrl}`);
           const resolved = await resolveHearThisAudioCandidates(safeMediaUrl);
           if (resolved.canonicalPageUrl) {
             ytDlpTargetUrl = resolved.canonicalPageUrl;
@@ -796,9 +797,11 @@ export async function downloadAndPrepareAudio(params: {
               });
               downloadedRawPath = directPath;
               usedPlatform = 'hearthis';
+              console.log(`[audioPipeline] Downloaded HearThis.at direct stream cleanly (${streamUrl})`);
               break;
             } catch (directErr) {
               lastErr = directErr instanceof Error ? directErr.message : String(directErr);
+              console.warn(`[audioPipeline] HearThis.at direct stream failed (${streamUrl}): ${lastErr}`);
               if (fs.existsSync(directPath)) {
                 try {
                   fs.unlinkSync(directPath);
@@ -811,6 +814,7 @@ export async function downloadAndPrepareAudio(params: {
           if (downloadedRawPath) {
             break;
           }
+          console.warn(`[audioPipeline] Falling back to yt-dlp for HearThis.at target: ${ytDlpTargetUrl}`);
         }
 
         let lastPctReport = 0;
@@ -819,6 +823,9 @@ export async function downloadAndPrepareAudio(params: {
           ytDlpTargetUrl.includes('youtube.com') ||
           ytDlpTargetUrl.includes('youtu.be');
         const ytCookiesPath = isYouTubeSource ? getYouTubeCookiesPath() : undefined;
+        console.log(
+          `[audioPipeline] Running yt-dlp for ${source.platform} (${ytDlpTargetUrl})${isYouTubeSource ? ` [cookies: ${ytCookiesPath ? 'D1 active' : 'none'}]` : ''}`,
+        );
         const ytDlpArgs = [
           '--no-playlist',
           '--newline',
@@ -922,102 +929,129 @@ export async function downloadAndPrepareAudio(params: {
 
   params.onStage?.('transcoding', 'Обработка аудио и подготовка обложки...');
 
-  const durationSeconds = await probeDurationSeconds(downloadedRawPath);
-  const { coverHqPath, thumbPath } = await prepareArtworkFiles(params.artworkUrl, safeId);
-
-  // Standard Bot API upload limit is 50 MB (target 47 MB). MTProto supports up to 2 GB (target 1.95 GB at up to 320 kbps).
-  const targetMaxBytes = params.allowLargeMtproto
-    ? 1950 * 1024 * 1024
-    : 47 * 1024 * 1024;
-  const maxSafeKbps = Math.floor((targetMaxBytes * 8) / (durationSeconds * 1000));
-  const BITRATE_LADDER = params.allowLargeMtproto
-    ? [320, 256, 192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32, 24]
-    : [192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32, 24];
-  const bitrateKbps = BITRATE_LADDER.find((b) => b <= maxSafeKbps) ?? 24;
-
   const ext = params.format === 'm4a' ? 'm4a' : 'mp3';
-  const audioCodecArgs =
-    params.format === 'm4a'
-      ? ['-c:a', 'aac', '-b:a', `${bitrateKbps}k`, '-movflags', '+faststart']
-      : ['-c:a', 'libmp3lame', '-compression_level', '7', '-b:a', `${bitrateKbps}k`, '-id3v2_version', '3'];
-
-  const audioPaths: string[] = [];
-  const rawStats = fs.statSync(downloadedRawPath);
-  const isAlreadyTargetM4a =
-    params.format === 'm4a' &&
-    downloadedRawPath.toLowerCase().endsWith('.m4a') &&
-    rawStats.size <= targetMaxBytes;
-
-  const runFfmpegWithProgress = async (args: string[], label: string) => {
-    let lastReport = 0;
-    await runCommand(
-      'ffmpeg',
-      ['-progress', 'pipe:1', '-nostats', ...args],
-      {
-        timeoutMs: params.allowLargeMtproto ? 20 * 60 * 1000 : 8 * 60 * 1000,
-        onStdoutLine: (line) => {
-          const m = line.match(/^out_time_us=(\d+)/);
-          if (m && durationSeconds > 0) {
-            const now = Date.now();
-            if (now - lastReport > 700) {
-              lastReport = now;
-              const sec = Number(m[1]) / 1_000_000;
-              const pct = Math.min(99, Math.max(0, Math.round((sec / durationSeconds) * 100)));
-              params.onStage?.('transcoding', `${label}: ${pct}%`);
-            }
-          }
-        },
-      },
-    );
-  };
-
   const outPath = resolveSafeDownloadPath(`${safeId}.${ext}`);
-  const args: string[] = ['-y', '-threads', '0', '-i', downloadedRawPath];
-  if (isAlreadyTargetM4a) {
-    args.push('-vn', '-c:a', 'copy', '-movflags', '+faststart');
-  } else {
-    if (coverHqPath && params.format === 'mp3') {
-      args.push('-i', coverHqPath, '-map', '0:a', '-map', '1:v', '-c:v', 'mjpeg', '-disposition:v', 'attached_pic');
-    } else {
-      args.push('-vn');
-    }
-    args.push(...audioCodecArgs);
-  }
-  args.push(
-    '-metadata',
-    `title=${params.title}`,
-    '-metadata',
-    `artist=${params.performer}`,
-    '-metadata',
-    `album=${params.album}`,
-    '-metadata',
-    `genre=${params.genre || 'Electronic'}`,
-    '-metadata',
-    `date=${params.date || ''}`,
-    outPath,
-  );
-  await runFfmpegWithProgress(
-    args,
-    isAlreadyTargetM4a ? 'Запись метаданных M4A' : `Кодирование ${ext.toUpperCase()} (${bitrateKbps} kbps)`,
-  );
-  audioPaths.push(outPath);
+  let coverHqPath: string | undefined;
+  let thumbPath: string | undefined;
+  let transcodeSucceeded = false;
 
-  // Cleanup raw downloaded file
   try {
-    fs.unlinkSync(downloadedRawPath);
-  } catch {
-    // ignore
+    const durationSeconds = await probeDurationSeconds(downloadedRawPath);
+    const artwork = await prepareArtworkFiles(params.artworkUrl, safeId);
+    coverHqPath = artwork.coverHqPath;
+    thumbPath = artwork.thumbPath;
+
+    // Standard Bot API upload limit is 50 MB (target 47 MB). MTProto supports up to 2 GB (target 1.95 GB at up to 320 kbps).
+    const targetMaxBytes = params.allowLargeMtproto
+      ? 1950 * 1024 * 1024
+      : 47 * 1024 * 1024;
+    const maxSafeKbps = Math.floor((targetMaxBytes * 8) / (durationSeconds * 1000));
+    const BITRATE_LADDER = params.allowLargeMtproto
+      ? [320, 256, 192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32, 24]
+      : [192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32, 24];
+    const bitrateKbps = BITRATE_LADDER.find((b) => b <= maxSafeKbps) ?? 24;
+
+    const rawStats = fs.statSync(downloadedRawPath);
+    const rawMb = (rawStats.size / (1024 * 1024)).toFixed(1);
+    const transportLabel = params.allowLargeMtproto ? 'MTProto (<=1.95 GB)' : 'Bot API (<=47 MB)';
+    console.log(
+      `[audioPipeline] Transcoding ${usedPlatform} raw=${rawMb}MB duration=${durationSeconds}s transport=${transportLabel} target=${ext.toUpperCase()}@${bitrateKbps}kbps`,
+    );
+
+    const audioCodecArgs =
+      params.format === 'm4a'
+        ? ['-c:a', 'aac', '-b:a', `${bitrateKbps}k`, '-movflags', '+faststart']
+        : ['-c:a', 'libmp3lame', '-compression_level', '7', '-b:a', `${bitrateKbps}k`, '-id3v2_version', '3'];
+
+    const audioPaths: string[] = [];
+    const isAlreadyTargetM4a =
+      params.format === 'm4a' &&
+      downloadedRawPath.toLowerCase().endsWith('.m4a') &&
+      rawStats.size <= targetMaxBytes;
+
+    const runFfmpegWithProgress = async (args: string[], label: string) => {
+      let lastReport = 0;
+      await runCommand(
+        'ffmpeg',
+        ['-progress', 'pipe:1', '-nostats', ...args],
+        {
+          timeoutMs: params.allowLargeMtproto ? 20 * 60 * 1000 : 8 * 60 * 1000,
+          onStdoutLine: (line) => {
+            const m = line.match(/^out_time_us=(\d+)/);
+            if (m && durationSeconds > 0) {
+              const now = Date.now();
+              if (now - lastReport > 700) {
+                lastReport = now;
+                const sec = Number(m[1]) / 1_000_000;
+                const pct = Math.min(99, Math.max(0, Math.round((sec / durationSeconds) * 100)));
+                params.onStage?.('transcoding', `${label}: ${pct}%`);
+              }
+            }
+          },
+        },
+      );
+    };
+
+    const args: string[] = ['-y', '-threads', '0', '-i', downloadedRawPath];
+    if (isAlreadyTargetM4a) {
+      args.push('-vn', '-c:a', 'copy', '-movflags', '+faststart');
+    } else {
+      if (coverHqPath && params.format === 'mp3') {
+        args.push('-i', coverHqPath, '-map', '0:a', '-map', '1:v', '-c:v', 'mjpeg', '-disposition:v', 'attached_pic');
+      } else {
+        args.push('-vn');
+      }
+      args.push(...audioCodecArgs);
+    }
+    args.push(
+      '-metadata',
+      `title=${params.title}`,
+      '-metadata',
+      `artist=${params.performer}`,
+      '-metadata',
+      `album=${params.album}`,
+      '-metadata',
+      `genre=${params.genre || 'Electronic'}`,
+      '-metadata',
+      `date=${params.date || ''}`,
+      outPath,
+    );
+    await runFfmpegWithProgress(
+      args,
+      isAlreadyTargetM4a ? 'Запись метаданных M4A' : `Кодирование ${ext.toUpperCase()} (${bitrateKbps} kbps)`,
+    );
+    audioPaths.push(outPath);
+
+    const totalSizeBytes = audioPaths.reduce((acc, p) => acc + (fs.existsSync(p) ? fs.statSync(p).size : 0), 0);
+    transcodeSucceeded = true;
+
+    return {
+      audioPaths,
+      coverHqPath,
+      thumbPath,
+      durationSeconds,
+      bitrateKbps,
+      totalSizeBytes,
+      sourcePlatform: usedPlatform,
+    };
+  } finally {
+    if (downloadedRawPath && fs.existsSync(downloadedRawPath)) {
+      try {
+        fs.unlinkSync(downloadedRawPath);
+      } catch {
+        // ignore
+      }
+    }
+    if (!transcodeSucceeded) {
+      for (const tempFile of [outPath, coverHqPath, thumbPath]) {
+        if (tempFile && fs.existsSync(tempFile)) {
+          try {
+            fs.unlinkSync(tempFile);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
   }
-
-  const totalSizeBytes = audioPaths.reduce((acc, p) => acc + (fs.existsSync(p) ? fs.statSync(p).size : 0), 0);
-
-  return {
-    audioPaths,
-    coverHqPath,
-    thumbPath,
-    durationSeconds,
-    bitrateKbps,
-    totalSizeBytes,
-    sourcePlatform: usedPlatform,
-  };
 }
