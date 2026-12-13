@@ -83,6 +83,12 @@ jobs:
         if: steps.cache-node-modules.outputs.cache-hit != 'true'
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
+      - name: Connect to Tailscale
+        if: ${{ secrets.TS_AUTHKEY != '' }}
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+
       - name: Run SetCast Worker
         env:
           WORKER_MODE: ${{ github.event.inputs.mode || 'poll' }}
