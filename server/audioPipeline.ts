@@ -13,6 +13,7 @@ const BIN_DIR = path.resolve(ROOT_DIR, 'bin');
 export const DOWNLOAD_DIR = path.resolve(ROOT_DIR, 'data', 'downloads');
 export const COVERS_DIR = path.resolve(ROOT_DIR, 'data', 'covers');
 const YT_DLP_LOCAL_PATH = path.resolve(BIN_DIR, 'yt-dlp');
+const YT_DLP_PLUGINS_DIR = path.resolve(BIN_DIR, 'ytdlp-plugins');
 
 const ALLOWED_MEDIA_HOSTS = [
   'soundcloud.com',
@@ -918,14 +919,16 @@ export async function downloadAndPrepareAudio(params: {
                 : []),
               {
                 label: proxyUrl
-                  ? 'proxy+android_vr,tv_simply(no-cookies)'
-                  : 'android_vr,tv_simply(no-cookies)',
+                  ? 'proxy+mweb,web_safari,android_vr,tv_simply(no-cookies)'
+                  : 'mweb,web_safari,android_vr,tv_simply(no-cookies)',
                 useCookies: false,
-                playerClients: 'android_vr,tv_simply',
+                playerClients: 'mweb,web_safari,android_vr,tv_simply',
                 useProxy: Boolean(proxyUrl),
               },
             ]
           : [{ label: source.platform, useCookies: false, useProxy: false }];
+
+        const hasPluginsDir = fs.existsSync(YT_DLP_PLUGINS_DIR);
 
         for (let stratIdx = 0; stratIdx < strategies.length; stratIdx++) {
           const strat = strategies[stratIdx];
@@ -947,6 +950,7 @@ export async function downloadAndPrepareAudio(params: {
               '--newline',
               '--js-runtimes',
               'node',
+              ...(hasPluginsDir ? ['--plugin-dirs', YT_DLP_PLUGINS_DIR] : []),
               ...(isYouTubeSource ? ['--remote-components', 'ejs:github'] : []),
               ...(strat.playerClients
                 ? ['--extractor-args', `youtube:player_client=${strat.playerClients}`]

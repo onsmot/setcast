@@ -62,14 +62,22 @@ jobs:
           path: node_modules
           key: ${{ runner.os }}-node22-${{ hashFiles('package.json', 'bun.lock') }}
 
-      - name: Cache yt-dlp binary
+      - name: Cache yt-dlp binary and plugins
         uses: actions/cache@v4
         with:
           path: bin
-          key: ${{ runner.os }}-ytdlp-bin-v1
+          key: ${{ runner.os }}-ytdlp-bin-v2
 
       - name: Install system media tools (ffmpeg)
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Start YouTube PO Token provider (bgutil) and install yt-dlp plugin
+        run: |
+          docker run --name bgutil-provider -d --init -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider:2.0.2 || true
+          if [ ! -d bin/ytdlp-plugins/bgutil/yt_dlp_plugins ]; then
+            mkdir -p bin/ytdlp-plugins/bgutil
+            curl -sSL https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/2.0.2/bgutil-ytdlp-pot-provider.zip -o /tmp/bgutil.zip && unzip -q -o /tmp/bgutil.zip -d bin/ytdlp-plugins/bgutil && rm -f /tmp/bgutil.zip || true
+          fi
 
       - name: Install dependencies
         if: steps.cache-node-modules.outputs.cache-hit != 'true'
