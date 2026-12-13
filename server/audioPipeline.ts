@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { AudioFormat, AudioPlatform, MediaSource } from '../shared/types.ts';
+import { getScraperProxyUrl } from './proxyState.ts';
 import { getYouTubeCookiesPath } from './store.ts';
 
 const execFileAsync = promisify(execFile);
@@ -724,6 +725,57 @@ async function downloadDirectAudioStream(params: {
   }
 }
 
+const YOUTUBE_AUTH_COOKIE_NAMES = new Set([
+  'LOGIN_INFO',
+  'SAPISID',
+  '__Secure-1PAPISID',
+  '__Secure-3PAPISID',
+  'SID',
+  'HSID',
+  'SSID',
+  '__Secure-1PSID',
+  '__Secure-3PSID',
+]);
+
+function inspectYouTubeCookiesFile(filePath: string): {
+  totalRows: number;
+  youtubeRows: number;
+  hasAuthCookies: boolean;
+} {
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    let totalRows = 0;
+    let youtubeRows = 0;
+    let hasAuthCookies = false;
+
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      let clean = trimmed;
+      if (clean.startsWith('#HttpOnly_')) {
+        clean = clean.slice('#HttpOnly_'.length);
+      } else if (clean.startsWith('#')) {
+        continue;
+      }
+      const cols = clean.split('\t');
+      if (cols.length < 6) continue;
+      totalRows++;
+      const domain = (cols[0] || '').toLowerCase();
+      const name = (cols[5] || '').trim();
+      if (domain.includes('youtube.com') || domain.includes('google.com')) {
+        youtubeRows++;
+        if (YOUTUBE_AUTH_COOKIE_NAMES.has(name)) {
+          hasAuthCookies = true;
+        }
+      }
+    }
+
+    return { totalRows, youtubeRows, hasAuthCookies };
+  } catch {
+    return { totalRows: 0, youtubeRows: 0, hasAuthCookies: false };
+  }
+}
+
 export interface PreparedAudioResult {
   audioPaths: string[];
   coverHqPath?: string;
@@ -817,62 +869,160 @@ export async function downloadAndPrepareAudio(params: {
           console.warn(`[audioPipeline] Falling back to yt-dlp for HearThis.at target: ${ytDlpTargetUrl}`);
         }
 
-        let lastPctReport = 0;
         const isYouTubeSource =
           source.platform === 'youtube' ||
           ytDlpTargetUrl.includes('youtube.com') ||
           ytDlpTargetUrl.includes('youtu.be');
         const ytCookiesPath = isYouTubeSource ? getYouTubeCookiesPath() : undefined;
-        console.log(
-          `[audioPipeline] Running yt-dlp for ${source.platform} (${ytDlpTargetUrl})${isYouTubeSource ? ` [cookies: ${ytCookiesPath ? 'D1 active' : 'none'}]` : ''}`,
-        );
-        const ytDlpArgs = [
-          '--no-playlist',
-          '--newline',
-          '--js-runtimes',
-          'node',
-          '--concurrent-fragments',
-          '12',
-          '--socket-timeout',
-          '15',
-          '--retries',
-          '3',
-          '--fragment-retries',
-          '5',
-          ...(ytCookiesPath ? ['--cookies', ytCookiesPath] : []),
-          '-f',
-          params.allowLargeMtproto ? 'bestaudio/best' : 'bestaudio[abr<=128]/bestaudio/best',
-          '-o',
-          outTemplate,
-          ytDlpTargetUrl,
-        ];
+        const cookieInspection = ytCookiesPath ? inspectYouTubeCookiesFile(ytCookiesPath) : null;
+        const proxyUrl = isYouTubeSource ? getScraperProxyUrl() : '';
 
-        await runCommand(
-          ytDlpCmd,
-          ytDlpArgs,
-          {
-            timeoutMs: params.allowLargeMtproto ? 15 * 60 * 1000 : 5 * 60 * 1000,
-            onStdoutLine: (line) => {
-              const m = line.match(/\[download\]\s+(\d+(?:\.\d+)?%)\s+of\s+~?\s*([^\s]+)(?:\s+at\s+([^\s]+))?/i);
-              if (m) {
-                const now = Date.now();
-                if (now - lastPctReport > 700) {
-                  lastPctReport = now;
-                  const speed = m[3] ? ` · ${m[3]}` : '';
-                  params.onStage?.('downloading', `Загрузка с ${source.label}: ${m[1]} (${m[2]}${speed})`);
+        if (isYouTubeSource) {
+          console.log(
+            `[audioPipeline] YouTube download target=${ytDlpTargetUrl} cookies=${
+              cookieInspection
+                ? `D1 (${cookieInspection.totalRows} rows, ytRows=${cookieInspection.youtubeRows}, auth=${cookieInspection.hasAuthCookies})`
+                : 'none'
+            } proxy=${proxyUrl ? 'configured' : 'none'}`,
+          );
+        } else {
+          console.log(`[audioPipeline] Running yt-dlp for ${source.platform} (${ytDlpTargetUrl})`);
+        }
+
+        interface YtDlpStrategy {
+          label: string;
+          useCookies: boolean;
+          playerClients?: string;
+          useProxy: boolean;
+        }
+
+        const strategies: YtDlpStrategy[] = isYouTubeSource
+          ? [
+              {
+                label: ytCookiesPath ? 'cookies+tv,web_safari,mweb,web' : 'default',
+                useCookies: Boolean(ytCookiesPath),
+                playerClients: ytCookiesPath ? 'tv,web_safari,mweb,web' : undefined,
+                useProxy: false,
+              },
+              ...(proxyUrl
+                ? [
+                    {
+                      label: ytCookiesPath
+                        ? 'proxy+cookies+tv,web_safari,mweb,web'
+                        : 'proxy+default',
+                      useCookies: Boolean(ytCookiesPath),
+                      playerClients: ytCookiesPath ? 'tv,web_safari,mweb,web' : undefined,
+                      useProxy: true,
+                    },
+                  ]
+                : []),
+              {
+                label: proxyUrl
+                  ? 'proxy+android_vr,tv_simply(no-cookies)'
+                  : 'android_vr,tv_simply(no-cookies)',
+                useCookies: false,
+                playerClients: 'android_vr,tv_simply',
+                useProxy: Boolean(proxyUrl),
+              },
+            ]
+          : [{ label: source.platform, useCookies: false, useProxy: false }];
+
+        for (let stratIdx = 0; stratIdx < strategies.length; stratIdx++) {
+          const strat = strategies[stratIdx];
+          let isolatedCookiesPath: string | undefined;
+          if (strat.useCookies && ytCookiesPath && fs.existsSync(ytCookiesPath)) {
+            isolatedCookiesPath = resolveSafeDownloadPath(`${safeId}_yt_cookies_${stratIdx}.txt`);
+            fs.copyFileSync(ytCookiesPath, isolatedCookiesPath);
+          }
+
+          try {
+            let lastPctReport = 0;
+            if (stratIdx > 0) {
+              console.log(`[audioPipeline] Retrying YouTube with strategy: ${strat.label}`);
+              params.onStage?.('downloading', `Повтор YouTube (${strat.label})...`);
+            }
+
+            const ytDlpArgs = [
+              '--no-playlist',
+              '--newline',
+              '--js-runtimes',
+              'node',
+              ...(isYouTubeSource ? ['--remote-components', 'ejs:github'] : []),
+              ...(strat.playerClients
+                ? ['--extractor-args', `youtube:player_client=${strat.playerClients}`]
+                : []),
+              ...(strat.useProxy && proxyUrl ? ['--proxy', proxyUrl] : []),
+              '--concurrent-fragments',
+              '12',
+              '--socket-timeout',
+              '15',
+              '--retries',
+              '3',
+              '--fragment-retries',
+              '5',
+              ...(isolatedCookiesPath ? ['--cookies', isolatedCookiesPath] : []),
+              '-f',
+              params.allowLargeMtproto ? 'bestaudio/best' : 'bestaudio[abr<=128]/bestaudio/best',
+              '-o',
+              outTemplate,
+              ytDlpTargetUrl,
+            ];
+
+            await runCommand(ytDlpCmd, ytDlpArgs, {
+              timeoutMs: params.allowLargeMtproto ? 15 * 60 * 1000 : 5 * 60 * 1000,
+              onStdoutLine: (line) => {
+                const m = line.match(
+                  /\[download\]\s+(\d+(?:\.\d+)?%)\s+of\s+~?\s*([^\s]+)(?:\s+at\s+([^\s]+))?/i,
+                );
+                if (m) {
+                  const now = Date.now();
+                  if (now - lastPctReport > 700) {
+                    lastPctReport = now;
+                    const speed = m[3] ? ` · ${m[3]}` : '';
+                    params.onStage?.(
+                      'downloading',
+                      `Загрузка с ${source.label}: ${m[1]} (${m[2]}${speed})`,
+                    );
+                  }
                 }
-              }
-            },
-          },
-        );
+              },
+            });
 
-        const files = fs
-          .readdirSync(DOWNLOAD_DIR)
-          .filter((f) => f.startsWith(`${safeId}_src.`) && !f.endsWith('.part') && !f.endsWith('.ytdl'));
-        if (files.length > 0) {
-          downloadedRawPath = resolveSafeDownloadPath(files[0]);
-          usedPlatform = source.platform;
+            const files = fs
+              .readdirSync(DOWNLOAD_DIR)
+              .filter(
+                (f) => f.startsWith(`${safeId}_src.`) && !f.endsWith('.part') && !f.endsWith('.ytdl'),
+              );
+            if (files.length > 0) {
+              downloadedRawPath = resolveSafeDownloadPath(files[0]);
+              usedPlatform = source.platform;
+              break;
+            }
+          } catch (stratErr) {
+            lastErr = stratErr instanceof Error ? stratErr.message : String(stratErr);
+            const isBotOrRateError =
+              lastErr.includes('Sign in to confirm') ||
+              lastErr.includes('HTTP Error 403') ||
+              lastErr.includes('LOGIN_REQUIRED');
+            if (!isBotOrRateError) {
+              throw stratErr;
+            }
+          } finally {
+            if (isolatedCookiesPath && fs.existsSync(isolatedCookiesPath)) {
+              try {
+                fs.unlinkSync(isolatedCookiesPath);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+
+        if (downloadedRawPath) {
           break;
+        }
+        if (lastErr) {
+          throw new Error(lastErr);
         }
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);
@@ -908,11 +1058,21 @@ export async function downloadAndPrepareAudio(params: {
 
   if (!downloadedRawPath || !fs.existsSync(downloadedRawPath)) {
     let cleanErr = lastErr;
-    if (lastErr.includes('Sign in to confirm')) {
-      const hasCookies = Boolean(getYouTubeCookiesPath());
-      cleanErr = hasCookies
-        ? 'Загруженные cookies.txt для YouTube устарели или отклонены. Обновите cookies.txt во вкладке «Настройки бота».'
-        : 'YouTube ограничил загрузку с серверного IP (требуются cookies). Загрузите cookies.txt во вкладке «Настройки бота» или выберите сет с SoundCloud / Apple Podcasts.';
+    if (lastErr.includes('Sign in to confirm') || lastErr.includes('LOGIN_REQUIRED')) {
+      const cookiesPath = getYouTubeCookiesPath();
+      const inspection = cookiesPath ? inspectYouTubeCookiesFile(cookiesPath) : null;
+      const hasProxy = Boolean(getScraperProxyUrl());
+      if (!inspection) {
+        cleanErr =
+          'YouTube ограничил загрузку с серверного IP (требуются cookies). Загрузите cookies.txt во вкладке «Настройки бота» или выберите сет с SoundCloud / Apple Podcasts.';
+      } else if (!inspection.hasAuthCookies) {
+        cleanErr =
+          `В загруженном cookies.txt (${inspection.totalRows} строк) отсутствуют авторизованные cookie YouTube (LOGIN_INFO/SAPISID/SID). Войдите в аккаунт YouTube в окне Инкогнито, откройте youtube.com/robots.txt, экспортируйте cookies.txt и сразу закройте окно Инкогнито.`;
+      } else {
+        cleanErr = hasProxy
+          ? `YouTube отклонил сессию с IP GitHub Actions даже с авторизованными cookies (${inspection.totalRows} строк) и прокси. Экспортируйте cookies заново в окне Инкогнито (youtube.com/robots.txt) и сразу закройте вкладку, либо проверьте прокси TRACKLISTS_PROXY_URL.`
+          : `YouTube отклонил сессию с IP GitHub Actions (Azure), несмотря на загруженные cookies (${inspection.totalRows} строк). Возможны 2 причины: 1) сессия Google была ротирована в открытом браузере (нужен экспорт в Инкогнито через youtube.com/robots.txt с немедленным закрытием окна); 2) IP дата-центра GitHub Actions заблокирован YouTube без резидентского прокси TRACKLISTS_PROXY_URL.`;
+      }
     } else if (lastErr.includes('Premieres in')) {
       const match = lastErr.match(/Premieres in ([^\n]+)/i);
       const timeStr = match ? match[1] : '';

@@ -281,7 +281,12 @@ function getEffectiveYouTubeCookies(): { content: string; lineCount: number; upd
   const envRaw = process.env.YOUTUBE_COOKIES?.trim();
   if (!envRaw) return null;
   const normalized = envRaw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-  const lines = normalized.split('\n').filter((l) => l.trim() && !l.trim().startsWith('#') && l.includes('\t'));
+  const lines = normalized.split('\n').filter((l) => {
+    const t = l.trim();
+    if (!t) return false;
+    if (t.startsWith('#HttpOnly_')) return t.split('\t').length >= 6;
+    return !t.startsWith('#') && t.includes('\t');
+  });
   const finalText = normalized.startsWith('#') ? `${normalized}\n` : `# Netscape HTTP Cookie File\n${normalized}\n`;
   return {
     content: finalText,

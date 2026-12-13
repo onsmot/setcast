@@ -506,12 +506,58 @@ export async function saveYouTubeCookies(content: string): Promise<{ cookies: Yo
   }
   const cookieLines = normalized
     .split('\n')
-    .filter((l) => l.trim() && !l.trim().startsWith('#') && l.includes('\t'));
+    .map((l) => l.trim())
+    .filter((l) => {
+      if (!l) return false;
+      if (l.startsWith('#HttpOnly_')) {
+        return l.split('\t').length >= 6;
+      }
+      if (l.startsWith('#')) return false;
+      return l.split('\t').length >= 6;
+    });
+
   if (cookieLines.length === 0) {
     throw new Error(
       'Не найден формат Netscape cookies.txt (строки с табуляцией). Используйте расширение «Get cookies.txt LOCALLY».',
     );
   }
+
+  const parsedRows = cookieLines.map((line) => {
+    const clean = line.startsWith('#HttpOnly_') ? line.slice('#HttpOnly_'.length) : line;
+    const cols = clean.split('\t');
+    return {
+      domain: (cols[0] || '').toLowerCase(),
+      name: (cols[5] || '').trim(),
+    };
+  });
+
+  const hasYouTubeDomain = parsedRows.some(
+    (r) => r.domain.includes('youtube.com') || r.domain.includes('google.com'),
+  );
+  if (!hasYouTubeDomain) {
+    throw new Error(
+      'В файле cookies.txt нет ни одной cookie для youtube.com или google.com. Откройте youtube.com и экспортируйте cookies с него.',
+    );
+  }
+
+  const AUTH_COOKIE_NAMES = new Set([
+    'LOGIN_INFO',
+    'SAPISID',
+    '__Secure-1PAPISID',
+    '__Secure-3PAPISID',
+    'SID',
+    'HSID',
+    'SSID',
+    '__Secure-1PSID',
+    '__Secure-3PSID',
+  ]);
+  const hasAuthCookie = parsedRows.some((r) => AUTH_COOKIE_NAMES.has(r.name));
+  if (!hasAuthCookie) {
+    throw new Error(
+      'В cookies.txt нет авторизованной сессии YouTube (отсутствуют LOGIN_INFO, SAPISID, SID, __Secure-1PSID). Вы не вошли в аккаунт YouTube при экспорте или расширение не сохранило HttpOnly cookies. Откройте YouTube в окне Инкогнито, войдите в аккаунт, перейдите на https://www.youtube.com/robots.txt, экспортируйте cookies.txt и сразу закройте окно Инкогнито.',
+    );
+  }
+
   const finalText = normalized.startsWith('#')
     ? `${normalized}\n`
     : `# Netscape HTTP Cookie File\n${normalized}\n`;

@@ -1025,7 +1025,9 @@ export function SettingsView({
               YouTube cookies.txt (в Cloudflare D1 для GitHub Actions)
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Экспортируйте cookies со страницы youtube.com в режиме инкогнито («Get cookies.txt LOCALLY») и загрузите — файл сохранится в D1 и передастся в yt-dlp.
+              1) Откройте окно Инкогнито и войдите в аккаунт YouTube. 2) Перейдите на{' '}
+              <span className="font-mono">youtube.com/robots.txt</span>, экспортируйте файл через
+              «Get cookies.txt LOCALLY» и <b>сразу закройте окно Инкогнито</b> (чтобы Google не сбросил сессию).
             </p>
           </div>
           {youtubeCookiesStatus.configured && (
