@@ -3,6 +3,7 @@ import {
   acquireCloudPollLock,
   ensureCloudTelegramWebhook,
   flushCloudWrites,
+  formatNetworkError,
   getCloudDbStatus,
   releaseCloudPollLock,
   syncFromCloudDb,
@@ -29,12 +30,19 @@ function escapeHtml(text: string): string {
 
 async function notifyTelegramChat(token: string, chatId: string, html: string): Promise<void> {
   if (!token || !chatId) return;
-  await telegramRequest(token, 'sendMessage', {
-    chat_id: chatId,
-    text: html,
-    parse_mode: 'HTML',
-    disable_web_page_preview: true,
-  }).catch(() => {});
+  try {
+    await telegramRequest(token, 'sendMessage', {
+      chat_id: chatId,
+      text: html,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
+  } catch (err) {
+    console.warn(
+      `[gh-worker] notifyTelegramChat failed:`,
+      formatNetworkError(err, 'https://api.telegram.org/bot<token>/sendMessage'),
+    );
+  }
 }
 
 async function main(): Promise<void> {
@@ -53,11 +61,12 @@ async function main(): Promise<void> {
   const cfUrl = getEnv('CF_STATE_URL');
   const cfSecret = getEnv('CF_STATE_SECRET');
   if (cfUrl && cfSecret) {
+    console.log(`[gh-worker] Синхронизация состояния с Cloudflare D1 (${cfUrl})...`);
     const ok = await syncFromCloudDb({ force: true, onJobsSynced: replaceJobsMapFromDb });
     if (!ok) {
       const status = getCloudDbStatus();
       throw new Error(
-        `Cloudflare D1 sync failed: ${status.lastError || 'check CF_STATE_URL, CF_STATE_SECRET, and Worker DB binding'}`,
+        `Cloudflare D1 sync failed for ${cfUrl}: ${status.lastError || 'check CF_STATE_URL, CF_STATE_SECRET, and Worker DB binding'}`,
       );
     }
     failOrphanedActiveJobsFromDb();
@@ -138,6 +147,11 @@ async function main(): Promise<void> {
       );
     }
   } catch (err) {
+    const formatted = formatNetworkError(err);
+    console.error(`[gh-worker] Ошибка выполнения в GitHub Actions:\n${formatted}`);
+    if (err instanceof Error && err.stack) {
+      console.error(`[gh-worker] Stack trace:\n${err.stack}`);
+    }
     const message = err instanceof Error ? err.message : String(err);
     await notifyTelegramChat(
       token,
@@ -153,6 +167,9 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  console.error('[gh-worker] Fatal failure:', formatNetworkError(err));
+  if (err instanceof Error && err.stack) {
+    console.error('[gh-worker] Full stack:\n', err.stack);
+  }
   process.exit(1);
 });

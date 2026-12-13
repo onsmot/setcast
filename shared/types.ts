@@ -125,6 +125,8 @@ export interface PublishedRecord {
   updatedAt?: string;
 }
 
+export type ExecutionBackend = 'github' | 'aistudio';
+
 export interface AppSettings {
   audioFormat: AudioFormat;
   publishMode: PublishMode;
@@ -135,6 +137,7 @@ export interface AppSettings {
   includeGenresHashtags: boolean;
   includeSourceLink: boolean;
   customFooter: string;
+  executionBackend: ExecutionBackend;
 }
 
 export interface TelegramConfigStatus {

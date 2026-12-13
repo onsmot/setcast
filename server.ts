@@ -27,16 +27,45 @@ import {
   splitPerformerAndTitle,
   validateProxyUrl,
 } from './server/scraper.ts';
+import {
+  enqueuePublishJob,
+  failOrphanedActiveJobsFromDb,
+  runAutoPollOnce,
+} from './server/jobRunner.ts';
+import {
+  getActiveCloudCredentials,
+  getCloudDbStatus,
+  initCloudDbBridge,
+  syncFromCloudDb,
+  validateCloudWorkerUrl,
+} from './server/cloudDb.ts';
+import { saveDbCloudConfig } from './server/db.ts';
+import {
+  getTelegramConfigStatus,
+  getTelegramCredentials,
+  loadState,
+  replaceJobsMapFromDb,
+  setRuntimeTelegramCredentials,
+} from './server/store.ts';
+import { telegramRequest } from './server/telegramBot.ts';
 
 const PORT = 3000;
 
 async function startServer() {
+  loadState();
+  initCloudDbBridge();
+  failOrphanedActiveJobsFromDb();
+  const initialCloud = getActiveCloudCredentials();
+  if (initialCloud.url && initialCloud.secret) {
+    void syncFromCloudDb({ force: true, onJobsSynced: replaceJobsMapFromDb });
+  }
+
   const app = express();
   app.use('/api/tracklists/import-html', express.json({ limit: '4mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, mode: 'thin-frontend-proxy' });
+    res.json({ ok: true, mode: 'hybrid-proxy-executor' });
   });
 
   app.get('/api/genres', (_req, res) => {
@@ -236,8 +265,145 @@ async function startServer() {
     }
   });
 
+  // Cloud sync config for AI Studio backend
+  app.post('/api/config/cloud', async (req, res) => {
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const rawSecret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
+      if (rawUrl && rawSecret) {
+        const cleanUrl = validateCloudWorkerUrl(rawUrl);
+        saveDbCloudConfig({ url: cleanUrl, secret: rawSecret });
+        await syncFromCloudDb({ force: true, onJobsSynced: replaceJobsMapFromDb });
+      }
+      res.json({ ok: true, cloud: getCloudDbStatus() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Status of AI Studio local execution contour
+  app.get('/api/backend/status', (_req, res) => {
+    const tg = getTelegramCredentials();
+    const tgConfig = getTelegramConfigStatus();
+    const cloud = getCloudDbStatus();
+    res.json({
+      ok: true,
+      mode: 'aistudio',
+      telegramConfigured: Boolean(tg.token && tg.channelId),
+      telegram: tgConfig,
+      cloudConfigured: Boolean(cloud.configured && cloud.connected),
+      cloud,
+    });
+  });
+
+  // Save Telegram bot credentials for local AI Studio execution
+  app.post('/api/backend/telegram', async (req, res) => {
+    try {
+      const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      const channelId = typeof req.body?.channelId === 'string' ? req.body.channelId.trim() : '';
+      if (token) {
+        const me = await telegramRequest<{ username?: string }>(token, 'getMe', {});
+        let channelTitle = '';
+        if (channelId) {
+          try {
+            const chat = await telegramRequest<{ title?: string }>(token, 'getChat', {
+              chat_id: channelId,
+            });
+            channelTitle = chat.title || '';
+          } catch {
+            // non-fatal
+          }
+        }
+        setRuntimeTelegramCredentials({
+          token,
+          channelId: channelId || undefined,
+          botUsername: me.username,
+          channelTitle: channelTitle || undefined,
+          connectionError: undefined,
+        });
+      } else if (channelId) {
+        setRuntimeTelegramCredentials({ channelId });
+      }
+      res.json({ ok: true, telegram: getTelegramConfigStatus() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // AI Studio local job runner
+  app.post('/api/jobs', async (req, res) => {
+    try {
+      const tg = getTelegramCredentials();
+      if (!tg.token || !tg.channelId) {
+        res.status(400).json({
+          error:
+            'Для выполнения в AI Studio укажите токен Telegram-бота и ID канала в «Настройках бота» (секция AI Studio).',
+        });
+        return;
+      }
+      const cloud = getActiveCloudCredentials();
+      if (cloud.url && cloud.secret) {
+        await syncFromCloudDb({ force: false, onJobsSynced: replaceJobsMapFromDb }).catch(() => {});
+      }
+      const tracklistUrl =
+        typeof req.body?.tracklistUrl === 'string' ? req.body.tracklistUrl.trim() : '';
+      if (!tracklistUrl) {
+        res.status(400).json({ error: 'Не указана ссылка на треклист.' });
+        return;
+      }
+      const job = enqueuePublishJob({
+        tracklistUrl,
+        tracklistId: typeof req.body?.tracklistId === 'string' ? req.body.tracklistId : undefined,
+        title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+        performer: typeof req.body?.performer === 'string' ? req.body.performer : undefined,
+        artworkUrl: typeof req.body?.artworkUrl === 'string' ? req.body.artworkUrl : undefined,
+        format: req.body?.format,
+        publishMode: req.body?.publishMode,
+        customAudioUrl:
+          typeof req.body?.customAudioUrl === 'string' ? req.body.customAudioUrl : undefined,
+        customArtworkUrl:
+          typeof req.body?.customArtworkUrl === 'string' ? req.body.customArtworkUrl : undefined,
+        sendToTelegram: true,
+      });
+      res.json({ ok: true, job, executedVia: 'aistudio' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // AI Studio local poll runner
+  app.post('/api/poll/run', async (_req, res) => {
+    try {
+      const tg = getTelegramCredentials();
+      if (!tg.token || !tg.channelId) {
+        res.status(400).json({
+          error:
+            'Для автопроверки через AI Studio укажите токен Telegram-бота и ID канала в «Настройках бота».',
+        });
+        return;
+      }
+      const cloud = getActiveCloudCredentials();
+      if (cloud.url && cloud.secret) {
+        await syncFromCloudDb({ force: false, onJobsSynced: replaceJobsMapFromDb }).catch(() => {});
+      }
+      const result = await runAutoPollOnce();
+      res.json({
+        ok: true,
+        scanned: result.scanned,
+        enqueued: result.enqueued,
+        executedVia: 'aistudio',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(400).json({ error: msg });
+    }
+  });
+
   app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'Маршрут удалён: веб-интерфейс работает напрямую с Cloudflare и GitHub.' });
+    res.status(404).json({ error: 'Маршрут не найден.' });
   });
 
   if (process.env.NODE_ENV !== 'production') {
