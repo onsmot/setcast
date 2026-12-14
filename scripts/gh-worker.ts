@@ -8,7 +8,7 @@ import {
   releaseCloudPollLock,
   syncFromCloudDb,
 } from '../server/cloudDb.ts';
-import { saveDbAutoPollState } from '../server/db.ts';
+import { getDbAutoPollState, saveDbAutoPollState } from '../server/db.ts';
 import {
   enqueuePublishJob,
   failOrphanedActiveJobsFromDb,
@@ -104,6 +104,18 @@ async function main(): Promise<void> {
     if (settings.executionBackend === 'aistudio') {
       console.log('[gh-worker] Выбран бэкенд AI Studio (executionBackend=aistudio). Пропуск планового запуска в GitHub Actions.');
       return;
+    }
+    const autoPollState = getDbAutoPollState();
+    const intervalMs = Math.max(5, Number(settings.autoPollIntervalMinutes) || 30) * 60_000;
+    const graceMs = Math.min(6 * 60_000, Math.floor(intervalMs * 0.25));
+    if (autoPollState.lastPollAt) {
+      const elapsedMs = Date.now() - Date.parse(autoPollState.lastPollAt);
+      if (Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs < intervalMs - graceMs) {
+        console.log(
+          `[gh-worker] Резервный cron GitHub Actions пропущен: последний автоопрос был ${Math.round(elapsedMs / 60000)} мин назад (< ${Math.round((intervalMs - graceMs) / 60000)} мин).`,
+        );
+        return;
+      }
     }
   }
 

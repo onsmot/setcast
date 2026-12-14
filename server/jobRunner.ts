@@ -819,11 +819,16 @@ export async function runAutoPollOnce(options?: {
   });
 
   // Separate pinned exclusives (kicker) from chronological Last Added items,
-  // then reverse normal Last Added items so OLDEST unposted set is published FIRST
-  // and NEWEST top set on 1001Tracklists lands at the bottom of Telegram channel.
-  const pinnedNew = unseen.filter((item) => Boolean(item.kicker));
-  const chronologicalOldestFirst = unseen.filter((item) => !item.kicker).reverse();
-  const batchToEnqueue = [...pinnedNew, ...chronologicalOldestFirst].slice(0, maxEnqueue);
+  // take up to maxEnqueue from the TOP (newest) of the feed first,
+  // then reverse normal items so OLDEST unposted set in this batch is published FIRST
+  // and NEWEST top set on 1001Tracklists lands at the bottom of the Telegram channel.
+  const pinnedNew = unseen.filter((item) => Boolean(item.kicker)).slice(0, maxEnqueue);
+  const normalCapacity = Math.max(0, maxEnqueue - pinnedNew.length);
+  const chronologicalOldestFirst = unseen
+    .filter((item) => !item.kicker)
+    .slice(0, normalCapacity)
+    .reverse();
+  const batchToEnqueue = [...pinnedNew, ...chronologicalOldestFirst];
 
   let totalEnqueued = 0;
   for (const item of batchToEnqueue) {
