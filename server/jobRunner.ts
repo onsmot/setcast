@@ -192,6 +192,7 @@ async function processNextJob(): Promise<void> {
       const job = jobsMap.get(jobId);
       if (!job) continue;
 
+      console.log(`[jobRunner] Processing job ${jobId} (${job.tracklistId}): ${job.title}`);
       try {
         updateJob(jobId, { status: 'scraping', progressText: 'Загрузка страницы треклиста и извлечение таймкодов...' });
         let details: TracklistDetails;
@@ -424,6 +425,9 @@ async function processNextJob(): Promise<void> {
           telegramMessageId,
           telegramMessageUrl,
         });
+        console.log(
+          `[jobRunner] Completed job ${jobId} (${job.tracklistId}): ${job.title}${audioDownloadWarning ? ' [without audio]' : ''}`,
+        );
 
         // Safe rate limiting delay between published jobs to prevent flooding 1001Tracklists or Telegram
         if (activeQueue.length > 0) {
@@ -435,6 +439,7 @@ async function processNextJob(): Promise<void> {
           rawMsg === 'fetch failed' || (err instanceof Error && (err as any).cause)
             ? formatNetworkError(err)
             : rawMsg;
+        console.error(`[jobRunner] Failed job ${jobId} (${job.tracklistId} "${job.title}"): ${msg}`);
         updateJob(jobId, {
           status: 'failed',
           progressText: 'Ошибка обработки',
@@ -449,16 +454,23 @@ async function processNextJob(): Promise<void> {
         });
         // Cancel remaining queued Telegram jobs in this batch so newer sets never jump ahead out of order
         if (job.sendToTelegram && activeQueue.length > 0) {
+          let deferredCount = 0;
           while (activeQueue.length > 0) {
             const pendingId = activeQueue.shift()!;
             const pendingJob = jobsMap.get(pendingId);
             if (pendingJob && pendingJob.sendToTelegram) {
+              deferredCount++;
               updateJob(pendingId, {
                 status: 'failed',
                 progressText: 'Отложено для сохранения строгого порядка публикаций',
                 error: 'Deferred after earlier job error to preserve strict chronological order',
               });
             }
+          }
+          if (deferredCount > 0) {
+            console.warn(
+              `[jobRunner] Deferred ${deferredCount} remaining queued job(s) after error on ${job.tracklistId}.`,
+            );
           }
         }
       }
@@ -769,7 +781,10 @@ export async function runAutoPollOnce(options?: {
   let lastPollError: unknown = null;
   for (const genreSlug of genresToCheck) {
     try {
-      const list = await fetchLatestTracklists({ genreSlug });
+      const list = await fetchLatestTracklists({
+        genreSlug,
+        skipPaginationEnrichment: true,
+      });
       totalScanned += list.length;
       for (const item of list) {
         if (!candidateMap.has(item.id)) {
@@ -794,7 +809,10 @@ export async function runAutoPollOnce(options?: {
   // If multiple genres were combined, align order with main 1001Tracklists Last Added feed
   if (genresToCheck.length > 1) {
     try {
-      const mainLastAdded = await fetchLatestTracklists({ genreSlug: '' });
+      const mainLastAdded = await fetchLatestTracklists({
+        genreSlug: '',
+        skipPaginationEnrichment: true,
+      });
       const rankById = new Map<string, number>();
       mainLastAdded.forEach((it, idx) => rankById.set(it.id, idx));
       orderedNewestFirst.sort((a, b) => {
@@ -829,6 +847,9 @@ export async function runAutoPollOnce(options?: {
     .slice(0, normalCapacity)
     .reverse();
   const batchToEnqueue = [...pinnedNew, ...chronologicalOldestFirst];
+  console.log(
+    `[jobRunner] autoPoll summary: genres=${genresToCheck.map((g) => g || 'all').join(',')}, scanned=${totalScanned}, candidates=${orderedNewestFirst.length}, unseen=${unseen.length}, enqueuing=${batchToEnqueue.length}`,
+  );
 
   let totalEnqueued = 0;
   for (const item of batchToEnqueue) {

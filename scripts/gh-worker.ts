@@ -184,6 +184,7 @@ async function main(): Promise<void> {
     }
 
     const maxEnqueue = Math.max(1, Math.min(20, Number.parseInt(getEnv('MAX_PER_RUN'), 10) || 8));
+    const jobIdsBeforePoll = new Set(jobsMap.keys());
     const pollStartedAt = new Date().toISOString();
     const pollResult = await runAutoPollOnce({
       awaitTrackedCheck: false,
@@ -194,15 +195,44 @@ async function main(): Promise<void> {
       lastPollResult: pollResult,
     });
 
+    const newBatchJobs = Array.from(jobsMap.values()).filter((j) => !jobIdsBeforePoll.has(j.id));
+    console.log(
+      `[gh-worker] Автоопрос завершён: просканировано ${pollResult.scanned}, новых в очереди ${pollResult.enqueued}.`,
+    );
+    if (newBatchJobs.length > 0) {
+      console.log(
+        `[gh-worker] Пачка к публикации (${newBatchJobs.length}): ${newBatchJobs.map((j) => `${j.tracklistId} (${j.title})`).join(' | ')}`,
+      );
+    }
+
     await waitForActiveQueueIdle();
     await runTrackedReleasesCheckOnce();
+
+    const completedJobs = newBatchJobs.filter((j) => jobsMap.get(j.id)?.status === 'completed');
+    const failedJobs = newBatchJobs.filter((j) => jobsMap.get(j.id)?.status === 'failed');
+    if (newBatchJobs.length > 0) {
+      console.log(
+        `[gh-worker] Итог пачки: успешно ${completedJobs.length}, с ошибкой ${failedJobs.length}.`,
+      );
+      for (const fj of failedJobs) {
+        const latest = jobsMap.get(fj.id);
+        console.error(
+          `[gh-worker] Ошибка задачи ${fj.tracklistId} (${fj.title}): ${latest?.error || 'unknown error'}`,
+        );
+      }
+    }
 
     if (notifyChatId) {
       await notifyTelegramChat(
         token,
         notifyChatId,
-        `Автопроверка завершена. Проверено сетов: <b>${pollResult.scanned}</b> · Новых в очереди: <b>${pollResult.enqueued}</b>.`,
+        `Автопроверка завершена. Проверено сетов: <b>${pollResult.scanned}</b> · Новых в очереди: <b>${pollResult.enqueued}</b> · Опубликовано: <b>${completedJobs.length}</b> · Ошибок: <b>${failedJobs.length}</b>.`,
       );
+    }
+
+    if (newBatchJobs.length > 0 && completedJobs.length === 0 && failedJobs.length > 0) {
+      const firstErr = jobsMap.get(failedJobs[0].id)?.error || 'Все задачи в пачке завершились с ошибкой.';
+      throw new Error(`Ни один сет из пачки не опубликован (${failedJobs.length} ошибок). Первая ошибка: ${firstErr}`);
     }
   } catch (err) {
     const formatted = formatNetworkError(err);

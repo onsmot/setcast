@@ -28,7 +28,7 @@ const ALLOWED_TRACKLIST_HOSTS = new Set([
 const CACHE_FILE = path.resolve(process.cwd(), 'data', 'scraper-cache.json');
 const LISTING_FRESH_MS = 15 * 60 * 1000;
 const DETAILS_FRESH_MS = 2 * 60 * 60 * 1000;
-const MIN_REQUEST_GAP_MS = 900;
+const MIN_REQUEST_GAP_MS = 1800;
 
 interface CacheEntry<T> {
   fetchedAt: number;
@@ -353,7 +353,8 @@ function getProxyDispatcher(): unknown {
 
 async function throttledFetch1001(targetUrl: string): Promise<{ status: number; finalUrl: string; html: string }> {
   const task = async () => {
-    const waitMs = Math.max(0, lastFetchAt + MIN_REQUEST_GAP_MS - Date.now());
+    const jitterMs = Math.floor(Math.random() * 400);
+    const waitMs = Math.max(0, lastFetchAt + MIN_REQUEST_GAP_MS + jitterMs - Date.now());
     if (waitMs > 0) {
       await new Promise((r) => setTimeout(r, waitMs));
     }
@@ -364,6 +365,10 @@ async function throttledFetch1001(targetUrl: string): Promise<{ status: number; 
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'en-US,en;q=0.9',
       Referer: 'https://www.1001tracklists.com/',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'same-origin',
+      'Upgrade-Insecure-Requests': '1',
     };
     if (savedGuidCookie) {
       headers.Cookie = savedGuidCookie;
@@ -959,6 +964,7 @@ function matchesGenreFilter(item: TracklistSummary, genreSlug: string): boolean 
 
 export async function fetchLatestTracklists(options?: {
   genreSlug?: string;
+  skipPaginationEnrichment?: boolean;
 }): Promise<TracklistSummary[]> {
   ensureCacheLoaded();
   const genreSlug = (options?.genreSlug || '').replace(/[^a-z0-9-]/gi, '');
@@ -973,7 +979,7 @@ export async function fetchLatestTracklists(options?: {
       const genreUrl = `https://www.1001tracklists.com/genre/${genreSlug}/index.html`;
       let genreItems = await scrapeTracklistListingPage(genreUrl);
       const genreCursor = memCache.scrollCursors?.[genreUrl];
-      if (genreItems.length > 0 && genreItems.length <= 20 && genreCursor?.hasMore && genreCursor.pos <= 20) {
+      if (!options?.skipPaginationEnrichment && genreItems.length > 0 && genreItems.length <= 20 && genreCursor?.hasMore && genreCursor.pos <= 20) {
         try {
           const extra = await loadMoreTracklistsFromSite({
             genreSlug,
@@ -1015,7 +1021,7 @@ export async function fetchLatestTracklists(options?: {
 
   let enrichedItems: TracklistSummary[] = [];
   const homeUrl = 'https://www.1001tracklists.com/';
-  if (homeItems.length > 0 && memCache.scrollCursors?.[homeUrl]?.hasMore) {
+  if (!options?.skipPaginationEnrichment && homeItems.length > 0 && memCache.scrollCursors?.[homeUrl]?.hasMore) {
     const knownWithArtwork = new Set(
       [...homeItems, ...(memCache.feedArchive || [])]
         .filter((item) => Boolean(item.artworkUrl))
@@ -1606,7 +1612,16 @@ export async function fetchTracklistDetails(
     );
   }
 
-  const { status, finalUrl, html } = await throttledFetch1001(safeUrl);
+  let { status, finalUrl, html } = await throttledFetch1001(safeUrl);
+
+  const isSoftRateLimit = (s: number, body: string) =>
+    (s === 429 || body.includes('limited due to overuse')) && !body.includes('turnstile-container');
+
+  if (isSoftRateLimit(status, html)) {
+    console.warn(`[scraper] Soft rate limit (HTTP ${status}) for ${safeUrl}; retrying once after 10s...`);
+    await new Promise((r) => setTimeout(r, 10_000));
+    ({ status, finalUrl, html } = await throttledFetch1001(safeUrl));
+  }
 
   if (isAntiBotResponse(status, html)) {
     subpageRateLimitedUntil = Date.now() + 5 * 60 * 1000;
