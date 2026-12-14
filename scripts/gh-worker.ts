@@ -172,12 +172,13 @@ async function main(): Promise<void> {
     }
 
     const maxEnqueue = Math.max(1, Math.min(20, Number.parseInt(getEnv('MAX_PER_RUN'), 10) || 8));
+    const pollStartedAt = new Date().toISOString();
     const pollResult = await runAutoPollOnce({
       awaitTrackedCheck: false,
       maxEnqueue,
     });
     saveDbAutoPollState({
-      lastPollAt: new Date().toISOString(),
+      lastPollAt: pollStartedAt,
       lastPollResult: pollResult,
     });
 

@@ -1986,11 +1986,12 @@ export default {
               console.log('[cron] executionBackend=aistudio in app_settings; skipping GitHub dispatch.');
               return;
             }
-            const intervalMins = Math.max(5, Number(appSettings?.autoPollIntervalMinutes) || 30);
+            const intervalMs = Math.max(5, Number(appSettings?.autoPollIntervalMinutes) || 30) * 60_000;
+            const graceMs = Math.min(6 * 60_000, Math.floor(intervalMs * 0.25));
             if (autoPollState?.lastPollAt) {
               const elapsedMs = Date.now() - Date.parse(autoPollState.lastPollAt);
-              if (Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs < intervalMins * 60_000 - 90_000) {
-                console.log(`[cron] Skipping dispatch: last poll was ${Math.round(elapsedMs / 60000)}m ago (< ${intervalMins}m).`);
+              if (Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs < intervalMs - graceMs) {
+                console.log(`[cron] Skipping dispatch: last poll was ${Math.round(elapsedMs / 60000)}m ago (< ${Math.round((intervalMs - graceMs) / 60000)}m).`);
                 return;
               }
             }
