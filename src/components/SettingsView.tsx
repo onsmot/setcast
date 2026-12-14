@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cloud,
+  Cpu,
   Database,
   FileKey2,
   GitBranch,
@@ -16,7 +17,13 @@ import {
   Upload,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { checkThreeContoursHealth, type ThreeContoursHealth } from '../api.ts';
+import {
+  checkThreeContoursHealth,
+  fetchAiStudioBackendStatus,
+  saveAiStudioTelegram,
+  type AiStudioBackendStatus,
+  type ThreeContoursHealth,
+} from '../api.ts';
 import type {
   AppSettings,
   AudioFormat,
@@ -63,7 +70,7 @@ interface SettingsViewProps {
   onSyncCloudDb: () => Promise<CloudDbStatus>;
   onDisconnectCloudDb: () => Promise<CloudDbStatus>;
   onSaveSettings: (patch: Partial<AppSettings>) => Promise<void>;
-  onTriggerPollNow: () => Promise<{ dispatchedVia: 'github' | 'cloudflare' }>;
+  onTriggerPollNow: () => Promise<{ dispatchedVia: 'github' | 'cloudflare' | 'aistudio' }>;
 }
 
 export function SettingsView({
@@ -120,6 +127,15 @@ export function SettingsView({
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [cloudMessage, setCloudMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const [aiStudioBotToken, setAiStudioBotToken] = useState('');
+  const [aiStudioTgSaving, setAiStudioTgSaving] = useState(false);
+  const [aiStudioTgMessage, setAiStudioTgMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [aiStudioBackendStatus, setAiStudioBackendStatus] = useState<AiStudioBackendStatus | null>(null);
+
+  const refreshAiStudioStatus = useCallback(() => {
+    fetchAiStudioBackendStatus().then(setAiStudioBackendStatus).catch(() => {});
+  }, []);
+
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
@@ -140,7 +156,8 @@ export function SettingsView({
 
   useEffect(() => {
     void runHealthDiagnostics();
-  }, [runHealthDiagnostics, cloudStatus.connected, telegramConfig.configured, telegramConfig.channelId]);
+    refreshAiStudioStatus();
+  }, [runHealthDiagnostics, refreshAiStudioStatus, cloudStatus.connected, telegramConfig.configured, telegramConfig.channelId]);
 
   useEffect(() => {
     setDraft(settings);
@@ -164,7 +181,7 @@ export function SettingsView({
     setGhWorkflow(githubConfig.workflowFile || 'setcast-worker.yml');
   }, [githubConfig.repo, githubConfig.branch, githubConfig.workflowFile]);
 
-  const canDispatch = cloudStatus.configured || githubConfig.hasPat;
+  const canDispatch = draft.executionBackend === 'aistudio' || cloudStatus.configured || githubConfig.hasPat;
 
   const handleConnectCloud = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -318,14 +335,44 @@ export function SettingsView({
     try {
       const res = await onTriggerPollNow();
       setPollFeedback(
-        res.dispatchedVia === 'github'
-          ? 'Workflow автопроверки запущен напрямую в GitHub Actions.'
-          : 'Workflow автопроверки запущен в GitHub Actions через Cloudflare Worker.',
+        res.dispatchedVia === 'aistudio'
+          ? 'Автопроверка запущена и выполняется в бэкенде AI Studio.'
+          : res.dispatchedVia === 'github'
+            ? 'Workflow автопроверки запущен напрямую в GitHub Actions.'
+            : 'Workflow автопроверки запущен в GitHub Actions через Cloudflare Worker.',
       );
     } catch (err) {
       setPollFeedback(err instanceof Error ? err.message : 'Ошибка запуска');
     } finally {
       setPollRunning(false);
+    }
+  };
+
+  const handleSaveAiStudioTelegram = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!aiStudioBotToken.trim()) return;
+    setAiStudioTgSaving(true);
+    setAiStudioTgMessage(null);
+    try {
+      const res = await saveAiStudioTelegram({
+        token: aiStudioBotToken.trim(),
+        channelId: channelId.trim() || undefined,
+      });
+      setAiStudioBotToken('');
+      setAiStudioTgMessage({
+        type: 'ok',
+        text: res.telegram.botUsername
+          ? `Токен сохранён в AI Studio: бот @${res.telegram.botUsername}`
+          : 'Токен Telegram сохранён в локальном бэкенде AI Studio.',
+      });
+      refreshAiStudioStatus();
+    } catch (err) {
+      setAiStudioTgMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Не удалось проверить токен бота',
+      });
+    } finally {
+      setAiStudioTgSaving(false);
     }
   };
 
@@ -922,8 +969,131 @@ export function SettingsView({
         <div className="pb-4 border-b border-slate-200 dark:border-white/10">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">Аудио, оформление и автопостинг</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Параметры сохраняются напрямую в Cloudflare D1 и сразу подхватываются воркером GitHub Actions.
+            Параметры сохраняются напрямую в Cloudflare D1 и сразу подхватываются выбранным бэкендом исполнения.
           </p>
+        </div>
+
+        {/* Backend Execution Switcher */}
+        <div className="bg-slate-50 dark:bg-[#0B0E14] border border-slate-200 dark:border-white/10 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-sky-500" />
+                Бэкенд выполнения задач (скачивание и публикация)
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Значение хранится в Cloudflare D1 и синхронизируется между всеми сессиями.
+              </p>
+            </div>
+            <span className="text-xs font-mono font-medium px-2 py-0.5 rounded border border-sky-300 dark:border-sky-500/30 text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-500/10 self-start sm:self-auto">
+              {draft.executionBackend === 'aistudio' ? 'Бэкенд: AI Studio' : 'Бэкенд: GitHub Actions'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <label
+              className={`flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-colors ${
+                draft.executionBackend !== 'aistudio'
+                  ? 'border-sky-500 bg-sky-50/50 dark:bg-sky-500/10'
+                  : 'border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/5'
+              }`}
+            >
+              <input
+                type="radio"
+                name="executionBackend"
+                value="github"
+                checked={draft.executionBackend !== 'aistudio'}
+                onChange={() => setDraft({ ...draft, executionBackend: 'github' })}
+                className="mt-0.5 text-sky-500 focus:ring-sky-500 cursor-pointer"
+              />
+              <div className="space-y-0.5">
+                <div className="text-xs font-medium text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <GitBranch className="w-3.5 h-3.5 text-slate-500" />
+                  GitHub Actions (GHA)
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Работает 24/7 в облаке по расписанию, даже если браузер закрыт. Выполняется на раннерах Azure.
+                </p>
+              </div>
+            </label>
+
+            <label
+              className={`flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-colors ${
+                draft.executionBackend === 'aistudio'
+                  ? 'border-sky-500 bg-sky-50/50 dark:bg-sky-500/10'
+                  : 'border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/5'
+              }`}
+            >
+              <input
+                type="radio"
+                name="executionBackend"
+                value="aistudio"
+                checked={draft.executionBackend === 'aistudio'}
+                onChange={() => setDraft({ ...draft, executionBackend: 'aistudio' })}
+                className="mt-0.5 text-sky-500 focus:ring-sky-500 cursor-pointer"
+              />
+              <div className="space-y-0.5">
+                <div className="text-xs font-medium text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Server className="w-3.5 h-3.5 text-sky-500" />
+                  AI Studio (локальный Node.js)
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Мгновенный старт без очереди GHA. Другие IP-адреса (Google Cloud) для обхода блокировок Azure.
+                </p>
+              </div>
+            </label>
+          </div>
+
+          {draft.executionBackend === 'aistudio' && (
+            <div className="space-y-2 pt-1 border-t border-slate-200 dark:border-white/10">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px]">
+                <span className="text-slate-600 dark:text-slate-400">
+                  Состояние контура AI Studio:
+                </span>
+                <span className="font-mono text-[11px] text-slate-800 dark:text-slate-200">
+                  {aiStudioBackendStatus?.telegramConfigured
+                    ? `Telegram настроен (${aiStudioBackendStatus.telegram.botUsername ? '@' + aiStudioBackendStatus.telegram.botUsername : 'бот активен'})`
+                    : 'Требуется указать токен Telegram-бота для публикации'}
+                </span>
+              </div>
+
+              {!aiStudioBackendStatus?.telegramConfigured && (
+                <div className="p-3 rounded-lg bg-sky-50/80 dark:bg-sky-500/10 border border-sky-200 dark:border-sky-500/20 space-y-2">
+                  <p className="text-[11px] text-sky-800 dark:text-sky-200">
+                    В GitHub Actions токен берётся из Secrets репозитория. Чтобы AI Studio мог скачивать и отправлять треклисты в Telegram напрямую, укажите токен бота здесь (он сохранится в защищённую локальную базу):
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={aiStudioBotToken}
+                      onChange={(e) => setAiStudioBotToken(e.target.value)}
+                      placeholder="123456789:AAFg..."
+                      className="flex-1 h-8 px-2.5 text-xs bg-white dark:bg-[#0B0E14] border border-slate-200 dark:border-white/10 rounded text-slate-900 dark:text-slate-100 placeholder:text-slate-400 font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={aiStudioTgSaving || !aiStudioBotToken.trim()}
+                      onClick={(e) => void handleSaveAiStudioTelegram(e)}
+                      className="px-3 h-8 rounded text-xs font-medium bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-white transition-colors whitespace-nowrap"
+                    >
+                      {aiStudioTgSaving ? 'Сохранение...' : 'Сохранить для AI Studio'}
+                    </button>
+                  </div>
+                  {aiStudioTgMessage && (
+                    <div
+                      className={`text-[11px] p-2 rounded ${
+                        aiStudioTgMessage.type === 'ok'
+                          ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300'
+                          : 'bg-red-100 dark:bg-red-500/20 text-red-800 dark:text-red-300'
+                      }`}
+                    >
+                      {aiStudioTgMessage.text}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1059,7 +1229,7 @@ export function SettingsView({
           {(autoPollStatus.lastPollAt || pollFeedback) && (
             <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
               {pollFeedback ||
-                `Последняя проверка (GH Actions): ${new Date(autoPollStatus.lastPollAt!).toLocaleString('ru-RU')} (проверено ${autoPollStatus.lastPollResult?.scanned ?? 0}, добавлено ${autoPollStatus.lastPollResult?.enqueued ?? 0})`}
+                `Последняя проверка (${draft.executionBackend === 'aistudio' ? 'AI Studio' : 'GH Actions'}): ${new Date(autoPollStatus.lastPollAt!).toLocaleString('ru-RU')} (проверено ${autoPollStatus.lastPollResult?.scanned ?? 0}, добавлено ${autoPollStatus.lastPollResult?.enqueued ?? 0})`}
             </div>
           )}
         </div>
@@ -1072,7 +1242,11 @@ export function SettingsView({
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-100 dark:bg-[#0B0E14] hover:bg-slate-200 dark:hover:bg-white/5 border border-slate-200 dark:border-white/10 disabled:opacity-40 text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap"
           >
             <Play className="w-3.5 h-3.5" />
-            {pollRunning ? 'Отправка в GitHub Actions...' : 'Запустить автопроверку сейчас'}
+            {pollRunning
+              ? draft.executionBackend === 'aistudio'
+                ? 'Проверка в AI Studio...'
+                : 'Отправка в GitHub Actions...'
+              : 'Запустить автопроверку сейчас'}
           </button>
 
           <div className="flex items-center gap-3">

@@ -9,7 +9,7 @@ import type {
   PublishMode,
   TracklistDetails,
 } from '../shared/types.ts';
-import { isCloudDbConfigured, resolveCloudForward } from './cloudDb.ts';
+import { formatNetworkError, isCloudDbConfigured, resolveCloudForward } from './cloudDb.ts';
 import {
   downloadAndPrepareAudio,
   prepareArtworkFiles,
@@ -109,18 +109,31 @@ function updateJob(jobId: string, patch: Partial<PublishJob>): PublishJob | unde
   return updated;
 }
 
-export function failOrphanedActiveJobsFromDb(): number {
+export function failOrphanedActiveJobsFromDb(options?: {
+  minAgeMs?: number;
+  ignoreCloudQueued?: boolean;
+}): number {
   const activeStatuses = new Set(['queued', 'scraping', 'downloading', 'transcoding', 'uploading']);
+  const minAgeMs = options?.minAgeMs ?? 0;
+  const now = Date.now();
   let count = 0;
   for (const job of jobsMap.values()) {
-    if (activeStatuses.has(job.status)) {
-      updateJob(job.id, {
-        status: 'failed',
-        progressText: 'Прервано в прошлом запуске (будет обработано заново)',
-        error: 'Interrupted previous worker run',
-      });
-      count++;
+    if (!activeStatuses.has(job.status)) continue;
+    if (options?.ignoreCloudQueued && job.status === 'queued' && job.id.startsWith('gh-')) {
+      continue;
     }
+    if (minAgeMs > 0) {
+      const updatedMs = Date.parse(job.updatedAt || job.createdAt || '');
+      if (Number.isFinite(updatedMs) && now - updatedMs < minAgeMs) {
+        continue;
+      }
+    }
+    updateJob(job.id, {
+      status: 'failed',
+      progressText: 'Прервано в прошлом запуске (будет обработано заново)',
+      error: 'Interrupted previous worker run',
+    });
+    count++;
   }
   return count;
 }
@@ -417,7 +430,11 @@ async function processNextJob(): Promise<void> {
           await new Promise((r) => setTimeout(r, 20_000));
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const msg =
+          rawMsg === 'fetch failed' || (err instanceof Error && (err as any).cause)
+            ? formatNetworkError(err)
+            : rawMsg;
         updateJob(jobId, {
           status: 'failed',
           progressText: 'Ошибка обработки',
@@ -749,6 +766,7 @@ export async function runAutoPollOnce(options?: {
   type CandidateItem = Awaited<ReturnType<typeof fetchLatestTracklists>>[number];
   const candidateMap = new Map<string, CandidateItem>();
 
+  let lastPollError: unknown = null;
   for (const genreSlug of genresToCheck) {
     try {
       const list = await fetchLatestTracklists({ genreSlug });
@@ -758,9 +776,18 @@ export async function runAutoPollOnce(options?: {
           candidateMap.set(item.id, item);
         }
       }
-    } catch {
-      // continue next genre
+    } catch (err) {
+      lastPollError = err;
+      console.warn(
+        `[jobRunner] autoPoll failed for genre "${genreSlug || 'all'}": ${formatNetworkError(err)}`,
+      );
     }
+  }
+
+  if (totalScanned === 0 && lastPollError) {
+    throw lastPollError instanceof Error
+      ? lastPollError
+      : new Error(formatNetworkError(lastPollError));
   }
 
   let orderedNewestFirst = Array.from(candidateMap.values());

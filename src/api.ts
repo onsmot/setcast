@@ -72,6 +72,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   includeGenresHashtags: true,
   includeSourceLink: true,
   customFooter: '',
+  executionBackend: 'github',
 };
 
 let bootstrapCache: { fetchedAt: number; promise: Promise<BootstrapPayload> } | null = null;
@@ -835,7 +836,21 @@ export async function createJob(payload: {
   sendToTelegram: boolean;
   customAudioUrl?: string;
   customArtworkUrl?: string;
-}): Promise<{ job: PublishJob; dispatchedVia: 'github' | 'cloudflare' }> {
+}): Promise<{ job: PublishJob; dispatchedVia: 'github' | 'cloudflare' | 'aistudio' }> {
+  const currentSettings = (await fetchSettings()).settings;
+
+  if (currentSettings.executionBackend === 'aistudio') {
+    const localRes = await requestLocalJson<{ ok: boolean; job: PublishJob; executedVia: 'aistudio' }>(
+      '/api/jobs',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+    invalidateBootstrapCache();
+    return { job: localRes.job, dispatchedVia: 'aistudio' };
+  }
+
   const now = new Date().toISOString();
   const tracklistId = payload.tracklistId || extractTracklistIdFromUrl(payload.tracklistUrl);
   const job: PublishJob = {
@@ -872,8 +887,26 @@ export async function createJob(payload: {
 export async function triggerAutoPollNow(): Promise<{
   lastPollAt: string;
   lastPollResult: { scanned: number; enqueued: number };
-  dispatchedVia: 'github' | 'cloudflare';
+  dispatchedVia: 'github' | 'cloudflare' | 'aistudio';
 }> {
+  const currentSettings = (await fetchSettings()).settings;
+
+  if (currentSettings.executionBackend === 'aistudio') {
+    const localRes = await requestLocalJson<{
+      ok: boolean;
+      scanned: number;
+      enqueued: number;
+      lastPollAt?: string;
+      executedVia: 'aistudio';
+    }>('/api/poll/run', { method: 'POST' });
+    invalidateBootstrapCache();
+    return {
+      lastPollAt: localRes.lastPollAt || new Date().toISOString(),
+      lastPollResult: { scanned: localRes.scanned, enqueued: localRes.enqueued },
+      dispatchedVia: 'aistudio',
+    };
+  }
+
   const res = await dispatchGitHubDirect({ mode: 'poll' });
   return {
     lastPollAt: new Date().toISOString(),
@@ -1227,6 +1260,11 @@ export async function connectCloudDb(payload: {
     lastError: undefined,
   });
 
+  void requestLocalJson('/api/config/cloud', {
+    method: 'POST',
+    body: JSON.stringify({ url: cleanUrl, secret: cleanSecret }),
+  }).catch(() => {});
+
   if (health.githubRepo && health.githubRepo.includes('/')) {
     const gh = readStoredGitHubConfig();
     if (!gh.pat && gh.repo === 'onsmot/setcast') {
@@ -1267,6 +1305,13 @@ export async function connectCloudDb(payload: {
 
 export async function syncCloudDbNow(): Promise<CloudSyncResponse> {
   invalidateBootstrapCache();
+  const stored = readStoredCloudConfig();
+  if (stored?.url && stored?.secret) {
+    void requestLocalJson('/api/config/cloud', {
+      method: 'POST',
+      body: JSON.stringify({ url: stored.url, secret: stored.secret }),
+    }).catch(() => {});
+  }
   const boot = await fetchBootstrapDirect(true);
   const tgRes = await fetchTelegramConfig().catch(() => null);
   return {
@@ -1500,5 +1545,28 @@ export async function checkThreeContoursHealth(): Promise<ThreeContoursHealth> {
   ]);
 
   return { checkedAt, proxy, cloudflare, telegram };
+}
+
+export interface AiStudioBackendStatus {
+  ok: boolean;
+  mode: string;
+  telegramConfigured: boolean;
+  telegram: TelegramConfigStatus;
+  cloudConfigured: boolean;
+  cloud: CloudDbStatus;
+}
+
+export async function fetchAiStudioBackendStatus(): Promise<AiStudioBackendStatus> {
+  return requestLocalJson<AiStudioBackendStatus>('/api/backend/status');
+}
+
+export async function saveAiStudioTelegram(params: {
+  token?: string;
+  channelId?: string;
+}): Promise<{ ok: boolean; telegram: TelegramConfigStatus }> {
+  return requestLocalJson<{ ok: boolean; telegram: TelegramConfigStatus }>('/api/backend/telegram', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
 }
 

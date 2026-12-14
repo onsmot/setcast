@@ -3,6 +3,7 @@ import {
   acquireCloudPollLock,
   ensureCloudTelegramWebhook,
   flushCloudWrites,
+  formatNetworkError,
   getCloudDbStatus,
   releaseCloudPollLock,
   syncFromCloudDb,
@@ -11,12 +12,15 @@ import { saveDbAutoPollState } from '../server/db.ts';
 import {
   enqueuePublishJob,
   failOrphanedActiveJobsFromDb,
+  removeJob,
   runAutoPollOnce,
   runTrackedReleasesCheckOnce,
   waitForActiveQueueIdle,
 } from '../server/jobRunner.ts';
 import { disconnectMtprotoClient } from '../server/mtproto.ts';
-import { jobsMap, loadState, replaceJobsMapFromDb } from '../server/store.ts';
+import { disableScraperProxyForProcess } from '../server/proxyState.ts';
+import { isTailscaleCgNatHost } from '../server/scraper.ts';
+import { jobsMap, loadState, replaceJobsMapFromDb, getScraperProxyStatus, maskProxyUrl, getScraperProxyUrl, setRuntimeScraperProxyUrl, getSettings } from '../server/store.ts';
 import { telegramRequest } from '../server/telegramBot.ts';
 
 function getEnv(name: string): string {
@@ -29,12 +33,19 @@ function escapeHtml(text: string): string {
 
 async function notifyTelegramChat(token: string, chatId: string, html: string): Promise<void> {
   if (!token || !chatId) return;
-  await telegramRequest(token, 'sendMessage', {
-    chat_id: chatId,
-    text: html,
-    parse_mode: 'HTML',
-    disable_web_page_preview: true,
-  }).catch(() => {});
+  try {
+    await telegramRequest(token, 'sendMessage', {
+      chat_id: chatId,
+      text: html,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
+  } catch (err) {
+    console.warn(
+      `[gh-worker] notifyTelegramChat failed:`,
+      formatNetworkError(err, 'https://api.telegram.org/bot<token>/sendMessage'),
+    );
+  }
 }
 
 async function main(): Promise<void> {
@@ -53,15 +64,47 @@ async function main(): Promise<void> {
   const cfUrl = getEnv('CF_STATE_URL');
   const cfSecret = getEnv('CF_STATE_SECRET');
   if (cfUrl && cfSecret) {
+    console.log(`[gh-worker] Синхронизация состояния с Cloudflare D1 (${cfUrl})...`);
     const ok = await syncFromCloudDb({ force: true, onJobsSynced: replaceJobsMapFromDb });
     if (!ok) {
       const status = getCloudDbStatus();
       throw new Error(
-        `Cloudflare D1 sync failed: ${status.lastError || 'check CF_STATE_URL, CF_STATE_SECRET, and Worker DB binding'}`,
+        `Cloudflare D1 sync failed for ${cfUrl}: ${status.lastError || 'check CF_STATE_URL, CF_STATE_SECRET, and Worker DB binding'}`,
       );
     }
-    failOrphanedActiveJobsFromDb();
+    failOrphanedActiveJobsFromDb({ minAgeMs: 25 * 60 * 1000, ignoreCloudQueued: true });
     await ensureCloudTelegramWebhook(token);
+  }
+
+  const settings = getSettings();
+  const envProxy = getEnv('TRACKLISTS_PROXY_URL');
+  const settingsProxy = String((settings as any).scraperProxyUrl || '').trim();
+  const isGhActions = getEnv('GITHUB_ACTIONS') === 'true';
+
+  if (settingsProxy) {
+    setRuntimeScraperProxyUrl(settingsProxy);
+  }
+  const activeProxyBeforeCheck = getScraperProxyUrl();
+  if (isGhActions && activeProxyBeforeCheck && isTailscaleCgNatHost(activeProxyBeforeCheck)) {
+    console.warn(
+      `[gh-worker] Прокси (${maskProxyUrl(activeProxyBeforeCheck)}) использует Tailscale IP (100.64.0.0/10), недоступный с GitHub Actions runner — прокси отключён для этого запуска.`,
+    );
+    disableScraperProxyForProcess();
+  } else if (isGhActions && envProxy && isTailscaleCgNatHost(envProxy) && !activeProxyBeforeCheck) {
+    disableScraperProxyForProcess();
+  }
+  const proxyStatus = getScraperProxyStatus();
+  console.log(`[gh-worker] Scraper proxy status: configured=${proxyStatus.configured}, fromEnv=${proxyStatus.fromEnv}, url=${maskProxyUrl(getScraperProxyUrl())}`);
+
+  if (workerMode === 'poll' && getEnv('GITHUB_EVENT_NAME') === 'schedule') {
+    if (!settings.autoPollEnabled) {
+      console.log('[gh-worker] Автопубликация отключена в настройках (autoPollEnabled=false). Пропуск планового запуска.');
+      return;
+    }
+    if (settings.executionBackend === 'aistudio') {
+      console.log('[gh-worker] Выбран бэкенд AI Studio (executionBackend=aistudio). Пропуск планового запуска в GitHub Actions.');
+      return;
+    }
   }
 
   let pollLockId: string | undefined;
@@ -83,6 +126,17 @@ async function main(): Promise<void> {
     if (workerMode === 'single') {
       if (!tracklistUrl) {
         throw new Error('TRACKLIST_URL is required when WORKER_MODE=single.');
+      }
+      const idMatch = tracklistUrl.match(/\/tracklist\/([a-z0-9]+)/i);
+      const targetId = idMatch?.[1] || '';
+      for (const existing of Array.from(jobsMap.values())) {
+        if (
+          existing.id.startsWith('gh-') &&
+          existing.status === 'queued' &&
+          (existing.tracklistUrl === tracklistUrl || (targetId && existing.tracklistId === targetId))
+        ) {
+          removeJob(existing.id);
+        }
       }
       const rawFormat = getEnv('AUDIO_FORMAT_OVERRIDE');
       const rawMode = getEnv('PUBLISH_MODE_OVERRIDE');
@@ -138,6 +192,11 @@ async function main(): Promise<void> {
       );
     }
   } catch (err) {
+    const formatted = formatNetworkError(err);
+    console.error(`[gh-worker] Ошибка выполнения в GitHub Actions:\n${formatted}`);
+    if (err instanceof Error && err.stack) {
+      console.error(`[gh-worker] Stack trace:\n${err.stack}`);
+    }
     const message = err instanceof Error ? err.message : String(err);
     await notifyTelegramChat(
       token,
@@ -153,6 +212,12 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  console.error('[gh-worker] Fatal error:', formatNetworkError(err));
+  if (err instanceof Error && err.stack) {
+    console.error(err.stack);
+    if ((err as any).cause instanceof Error && (err as any).cause.stack) {
+      console.error('Caused by:', (err as any).cause.stack);
+    }
+  }
   process.exit(1);
 });

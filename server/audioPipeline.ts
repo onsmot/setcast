@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { AudioFormat, AudioPlatform, MediaSource } from '../shared/types.ts';
+import { formatNetworkError } from './cloudDb.ts';
 import { getScraperProxyUrl } from './proxyState.ts';
 import { getMixcloudCookiesPath, getYouTubeCookiesPath } from './store.ts';
 
@@ -146,12 +147,19 @@ export async function loadArtworkBuffer(artworkInput: string): Promise<Buffer> {
     throw new Error('Запрещённый локальный адрес изображения');
   }
 
-  const res = await fetch(parsed.toString(), {
-    headers: {
-      'User-Agent': 'Mozilla/5.0',
-    },
-    signal: AbortSignal.timeout(20_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(parsed.toString(), {
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+      },
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (err) {
+    const wrapped = new Error(`Ошибка загрузки обложки: ${formatNetworkError(err, parsed.toString())}`);
+    (wrapped as any).cause = err;
+    throw wrapped;
+  }
   if (!res.ok) {
     throw new Error(`Не удалось загрузить обложку (HTTP ${res.status})`);
   }
@@ -641,15 +649,22 @@ async function downloadDirectAudioStream(params: {
     throw new Error('Недопустимый URL аудиопотока');
   }
 
-  const res = await fetch(safeUrl, {
-    headers: {
-      'User-Agent': BROWSER_USER_AGENT,
-      Referer: 'https://hearthis.at/',
-      Accept: 'audio/*,*/*;q=0.8',
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(params.timeoutMs),
-  });
+  let res: Response;
+  try {
+    res = await fetch(safeUrl, {
+      headers: {
+        'User-Agent': BROWSER_USER_AGENT,
+        Referer: 'https://hearthis.at/',
+        Accept: 'audio/*,*/*;q=0.8',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(params.timeoutMs),
+    });
+  } catch (err) {
+    const wrapped = new Error(`Ошибка скачивания аудиопотока: ${formatNetworkError(err, safeUrl)}`);
+    (wrapped as any).cause = err;
+    throw wrapped;
+  }
 
   if (!res.ok || !res.body) {
     throw new Error(`HTTP ${res.status} при скачивании аудиопотока`);

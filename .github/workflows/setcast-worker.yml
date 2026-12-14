@@ -1,6 +1,8 @@
 name: SetCast Worker (yt-dlp + ffmpeg + MTProto)
 
 on:
+  schedule:
+    - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
       mode:

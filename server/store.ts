@@ -11,6 +11,7 @@ import type {
   YouTubeCookiesStatus,
 } from '../shared/types.ts';
 import { initCloudDbBridge } from './cloudDb.ts';
+import { setRuntimeScraperProxyUrl } from './proxyState.ts';
 import {
   clearDbHistory,
   deleteDbHistoryRecord,
@@ -90,6 +91,12 @@ export function loadState(): void {
       // ignore disk sync error
     }
   }
+
+  // Sync scraper proxy from settings/env on load
+  const currentSettings = getDbSettings();
+  if ((currentSettings as any).scraperProxyUrl) {
+    setRuntimeScraperProxyUrl((currentSettings as any).scraperProxyUrl);
+  }
 }
 
 export function saveState(): void {
@@ -112,6 +119,9 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     ),
   };
   saveDbSettings(updated);
+  if ((patch as any).scraperProxyUrl !== undefined) {
+    setRuntimeScraperProxyUrl(String((patch as any).scraperProxyUrl || ''));
+  }
   return updated;
 }
 

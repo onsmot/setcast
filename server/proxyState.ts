@@ -1,13 +1,24 @@
 import type { ScraperProxyStatus } from '../shared/types.ts';
 
 let runtimeProxyUrl = process.env.TRACKLISTS_PROXY_URL?.trim() || '';
+let runtimeProxyDisabled = false;
 
 export function getScraperProxyUrl(): string {
+  if (runtimeProxyDisabled) return '';
   return runtimeProxyUrl || process.env.TRACKLISTS_PROXY_URL?.trim() || '';
 }
 
 export function setRuntimeScraperProxyUrl(proxyUrl: string): void {
-  runtimeProxyUrl = proxyUrl.trim();
+  const trimmed = proxyUrl.trim();
+  if (trimmed) {
+    runtimeProxyDisabled = false;
+  }
+  runtimeProxyUrl = trimmed;
+}
+
+export function disableScraperProxyForProcess(): void {
+  runtimeProxyDisabled = true;
+  runtimeProxyUrl = '';
 }
 
 export function maskProxyUrl(raw: string): string {

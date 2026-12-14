@@ -20,7 +20,7 @@ import type {
   TracklistDetails,
 } from '../../shared/types.ts';
 import { readImageFileAsDataUrl } from '../utils/imageFile.ts';
-import { ArtworkImage } from './ArtworkImage.tsx';
+import { ArtworkImage, resolveArtworkSrc } from './ArtworkImage.tsx';
 
 function sanitizeClientTracks(tracks: TrackItem[]): TrackItem[] {
   const hasAnyPositiveCue = tracks.some(
@@ -680,9 +680,18 @@ export function ReleaseInspector({
               <div className="max-w-md mx-auto bg-white dark:bg-[#17212B] border border-slate-200 dark:border-white/10 rounded-xl overflow-hidden text-[13px] text-slate-900 dark:text-slate-100 shadow-xs dark:shadow-none">
                 {effectiveArtworkUrl && (
                   <img
-                    src={effectiveArtworkUrl}
+                    src={resolveArtworkSrc(effectiveArtworkUrl)}
                     alt={details.title}
                     referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      const img = e.currentTarget;
+                      if (img.dataset.fallbackTried !== '1' && img.src !== effectiveArtworkUrl) {
+                        img.dataset.fallbackTried = '1';
+                        img.src = effectiveArtworkUrl;
+                      } else {
+                        img.style.display = 'none';
+                      }
+                    }}
                     className="w-full h-44 object-cover"
                   />
                 )}

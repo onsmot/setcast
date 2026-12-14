@@ -146,6 +146,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   includeGenresHashtags: true,
   includeSourceLink: true,
   customFooter: '',
+  executionBackend: 'github',
 };
 
 export function getDbSettings(): AppSettings {

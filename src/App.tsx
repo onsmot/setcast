@@ -97,6 +97,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   includeGenresHashtags: true,
   includeSourceLink: true,
   customFooter: '',
+  executionBackend: 'github',
 };
 
 export default function App() {
@@ -457,15 +458,19 @@ export default function App() {
       });
       setJobs((prev) => [res.job, ...prev]);
       showToast(
-        res.dispatchedVia === 'github'
-          ? 'Задача запущена напрямую в GitHub Actions'
-          : 'Задача отправлена в GitHub Actions через Cloudflare',
+        res.dispatchedVia === 'aistudio'
+          ? 'Задача запущена в бэкенде AI Studio'
+          : res.dispatchedVia === 'github'
+            ? 'Задача запущена напрямую в GitHub Actions'
+            : 'Задача отправлена в GitHub Actions через Cloudflare',
       );
       setInspectorOpen(false);
       setActiveTab('jobs');
-      fetchGitHubWorkflowRuns()
-        .then((r) => setGithubRuns(r.runs))
-        .catch(() => {});
+      if (res.dispatchedVia !== 'aistudio') {
+        fetchGitHubWorkflowRuns()
+          .then((r) => setGithubRuns(r.runs))
+          .catch(() => {});
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Ошибка запуска', true);
     }
@@ -473,7 +478,7 @@ export default function App() {
 
   const handleQuickPublish = async (item: TracklistSummary, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!cloudConfig.configured && !githubConfig.hasPat) {
+    if (settings.executionBackend !== 'aistudio' && !cloudConfig.configured && !githubConfig.hasPat) {
       showToast('Подключите Cloudflare Worker или GitHub PAT во вкладке «Настройки бота»', true);
       setActiveTab('settings');
       return;
@@ -490,13 +495,17 @@ export default function App() {
       });
       setJobs((prev) => [res.job, ...prev]);
       showToast(
-        res.dispatchedVia === 'github'
-          ? `«${item.title}» запущен напрямую в GitHub Actions`
-          : `«${item.title}» отправлен в GitHub Actions через Cloudflare`,
+        res.dispatchedVia === 'aistudio'
+          ? `«${item.title}» запущен в бэкенде AI Studio`
+          : res.dispatchedVia === 'github'
+            ? `«${item.title}» запущен напрямую в GitHub Actions`
+            : `«${item.title}» отправлен в GitHub Actions через Cloudflare`,
       );
-      fetchGitHubWorkflowRuns()
-        .then((r) => setGithubRuns(r.runs))
-        .catch(() => {});
+      if (res.dispatchedVia !== 'aistudio') {
+        fetchGitHubWorkflowRuns()
+          .then((r) => setGithubRuns(r.runs))
+          .catch(() => {});
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Ошибка запуска GitHub Actions', true);
     }
@@ -1169,13 +1178,17 @@ export default function App() {
                 });
                 setJobs((prev) => [res.job, ...prev]);
                 showToast(
-                  res.dispatchedVia === 'github'
-                    ? 'Повторный запуск отправлен напрямую в GitHub Actions'
-                    : 'Повторный запуск отправлен в GitHub Actions через Cloudflare',
+                  res.dispatchedVia === 'aistudio'
+                    ? 'Повторный запуск отправлен в бэкенд AI Studio'
+                    : res.dispatchedVia === 'github'
+                      ? 'Повторный запуск отправлен напрямую в GitHub Actions'
+                      : 'Повторный запуск отправлен в GitHub Actions через Cloudflare',
                 );
-                fetchGitHubWorkflowRuns()
-                  .then((r) => setGithubRuns(r.runs))
-                  .catch(() => {});
+                if (res.dispatchedVia !== 'aistudio') {
+                  fetchGitHubWorkflowRuns()
+                    .then((r) => setGithubRuns(r.runs))
+                    .catch(() => {});
+                }
               }}
               onDeleteJob={async (jobId) => {
                 const res = await deleteJob(jobId);

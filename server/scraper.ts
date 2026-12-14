@@ -11,7 +11,8 @@ import type {
   TracklistScrollCursor,
   TracklistSummary,
 } from '../shared/types.ts';
-import { getScraperProxyUrl } from './proxyState.ts';
+import { formatNetworkError } from './cloudDb.ts';
+import { getScraperProxyUrl, maskProxyUrl } from './proxyState.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -282,7 +283,17 @@ export function validateProxyUrl(rawUrl: string): string {
     throw new Error('Поддерживаются только http:// и https:// прокси.');
   }
   const host = parsed.hostname.toLowerCase();
-  if (
+  
+  // Helper to check IPv4 in range 100.64.0.0 - 100.127.255.255 (Tailscale CGNAT 100.64.0.0/10)
+  const isTailscaleCgNat = (ip: string): boolean => {
+    const parts = ip.split('.').map(Number);
+    if (parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127 && parts[2] >= 0 && parts[2] <= 255 && parts[3] >= 0 && parts[3] <= 255) {
+      return true;
+    }
+    return false;
+  };
+
+  const isLocalOrPrivate =
     host === 'localhost' ||
     host === '127.0.0.1' ||
     host === '::1' ||
@@ -290,11 +301,31 @@ export function validateProxyUrl(rawUrl: string): string {
     /^10\./.test(host) ||
     /^192\.168\./.test(host) ||
     /^169\.254\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-  ) {
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+
+  if (isLocalOrPrivate && !isTailscaleCgNat(host)) {
     throw new Error('Локальные и внутренние IP-адреса прокси запрещены.');
   }
   return parsed.toString();
+}
+
+export function isTailscaleCgNatHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase();
+    const parts = host.split('.').map(Number);
+    return (
+      parts.length === 4 &&
+      parts[0] === 100 &&
+      parts[1] >= 64 &&
+      parts[1] <= 127 &&
+      parts[2] >= 0 &&
+      parts[2] <= 255 &&
+      parts[3] >= 0 &&
+      parts[3] <= 255
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function clearScraperRateLimit(): void {
@@ -347,7 +378,30 @@ async function throttledFetch1001(targetUrl: string): Promise<{ status: number; 
       fetchOpts.dispatcher = dispatcher;
     }
 
-    const res = await fetch(targetUrl, fetchOpts);
+    let res: Response;
+    try {
+      res = await fetch(targetUrl, fetchOpts);
+    } catch (err) {
+      const proxyUrl = getScraperProxyUrl();
+      if (dispatcher && proxyUrl) {
+        console.warn(
+          `[scraper] Proxy ${maskProxyUrl(proxyUrl)} failed for ${targetUrl} (${formatNetworkError(err)}), retrying direct...`,
+        );
+        try {
+          res = await fetch(targetUrl, { headers, redirect: 'follow' });
+        } catch (directErr) {
+          const wrapped = new Error(
+            `Ошибка сети (${targetUrl} via proxy ${maskProxyUrl(proxyUrl)}: ${formatNetworkError(err)}; direct: ${formatNetworkError(directErr)})`,
+          );
+          (wrapped as any).cause = directErr;
+          throw wrapped;
+        }
+      } else {
+        const wrapped = new Error(`Ошибка сети (${targetUrl}): ${formatNetworkError(err)}`);
+        (wrapped as any).cause = err;
+        throw wrapped;
+      }
+    }
 
     const setCookie = res.headers.get('set-cookie');
     if (setCookie) {
@@ -403,7 +457,35 @@ async function throttledPost1001Form(
       fetchOpts.dispatcher = dispatcher;
     }
 
-    const res = await fetch(targetUrl, fetchOpts);
+    let res: Response;
+    try {
+      res = await fetch(targetUrl, fetchOpts);
+    } catch (err) {
+      const proxyUrl = getScraperProxyUrl();
+      if (dispatcher && proxyUrl) {
+        console.warn(
+          `[scraper] Proxy ${maskProxyUrl(proxyUrl)} failed for POST ${targetUrl} (${formatNetworkError(err)}), retrying direct...`,
+        );
+        try {
+          res = await fetch(targetUrl, {
+            method: 'POST',
+            headers,
+            body,
+            redirect: 'follow',
+          });
+        } catch (directErr) {
+          const wrapped = new Error(
+            `Ошибка сети (POST ${targetUrl} via proxy ${maskProxyUrl(proxyUrl)}: ${formatNetworkError(err)}; direct: ${formatNetworkError(directErr)})`,
+          );
+          (wrapped as any).cause = directErr;
+          throw wrapped;
+        }
+      } else {
+        const wrapped = new Error(`Ошибка сети (POST ${targetUrl}): ${formatNetworkError(err)}`);
+        (wrapped as any).cause = err;
+        throw wrapped;
+      }
+    }
     const setCookie = res.headers.get('set-cookie');
     if (setCookie) {
       const m = setCookie.match(/guid=[^;]+/);
@@ -888,9 +970,23 @@ export async function fetchLatestTracklists(options?: {
     );
 
     try {
-      const genreItems = await scrapeTracklistListingPage(
-        `https://www.1001tracklists.com/genre/${genreSlug}/index.html`,
-      );
+      const genreUrl = `https://www.1001tracklists.com/genre/${genreSlug}/index.html`;
+      let genreItems = await scrapeTracklistListingPage(genreUrl);
+      const genreCursor = memCache.scrollCursors?.[genreUrl];
+      if (genreItems.length > 0 && genreItems.length <= 20 && genreCursor?.hasMore && genreCursor.pos <= 20) {
+        try {
+          const extra = await loadMoreTracklistsFromSite({
+            genreSlug,
+            onlyAudio: false,
+            cursor: genreCursor,
+          });
+          if (extra.newItems.length > 0) {
+            genreItems = mergeSummaryLists(genreItems, extra.newItems);
+          }
+        } catch {
+          // Ignore optional pagination enrichment error
+        }
+      }
       const merged = mergeSummaryLists(genreItems, localArchive);
       upsertFeedArchive(genreItems);
       return merged;
@@ -917,7 +1013,35 @@ export async function fetchLatestTracklists(options?: {
     return [];
   }
 
-  const freshMerged = mergeSummaryLists(homeItems, rssItems);
+  let enrichedItems: TracklistSummary[] = [];
+  const homeUrl = 'https://www.1001tracklists.com/';
+  if (homeItems.length > 0 && memCache.scrollCursors?.[homeUrl]?.hasMore) {
+    const knownWithArtwork = new Set(
+      [...homeItems, ...(memCache.feedArchive || [])]
+        .filter((item) => Boolean(item.artworkUrl))
+        .map((item) => item.id),
+    );
+    const missingArtworkCount = rssItems.filter((item) => !knownWithArtwork.has(item.id)).length;
+    if (missingArtworkCount >= 5 || memCache.scrollCursors[homeUrl].pos <= 20) {
+      for (let page = 0; page < 2; page += 1) {
+        const cursor = memCache.scrollCursors?.[homeUrl];
+        if (!cursor || !cursor.hasMore || cursor.pos >= 55) break;
+        try {
+          const extra = await loadMoreTracklistsFromSite({
+            genreSlug: '',
+            onlyAudio: false,
+            cursor,
+          });
+          if (extra.newItems.length === 0) break;
+          enrichedItems = mergeSummaryLists(enrichedItems, extra.newItems);
+        } catch {
+          break;
+        }
+      }
+    }
+  }
+
+  const freshMerged = mergeSummaryLists(homeItems, enrichedItems, rssItems);
   return upsertFeedArchive(freshMerged);
 }
 

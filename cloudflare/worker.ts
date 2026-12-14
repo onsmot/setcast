@@ -1953,8 +1953,53 @@ export default {
   async scheduled(_event: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       (async () => {
-        const result = await dispatchGitHubWorkflow(env, { mode: 'poll' });
         const nowIso = new Date().toISOString();
+        if (env.DB) {
+          try {
+            await ensureD1Schema(env.DB);
+            const rows = await env.DB.prepare(
+              "SELECT key, value FROM settings WHERE key IN ('app_settings', 'autopoll_state')",
+            ).all<{ key: string; value: string }>();
+            interface CronAppSettings {
+              autoPollEnabled?: boolean;
+              autoPollIntervalMinutes?: number;
+              executionBackend?: string;
+            }
+            interface CronAutoPollState {
+              lastPollAt?: string | null;
+            }
+            const settingsMap = new Map<string, string>();
+            for (const row of rows.results || []) {
+              settingsMap.set(row.key, row.value);
+            }
+            const appSettings = settingsMap.has('app_settings')
+              ? parseJsonSafe<CronAppSettings | null>(settingsMap.get('app_settings'), null)
+              : null;
+            const autoPollState = settingsMap.has('autopoll_state')
+              ? parseJsonSafe<CronAutoPollState | null>(settingsMap.get('autopoll_state'), null)
+              : null;
+            if (appSettings?.autoPollEnabled === false) {
+              console.log('[cron] Auto-poll disabled in app_settings; skipping dispatch.');
+              return;
+            }
+            if (appSettings?.executionBackend === 'aistudio') {
+              console.log('[cron] executionBackend=aistudio in app_settings; skipping GitHub dispatch.');
+              return;
+            }
+            const intervalMins = Math.max(5, Number(appSettings?.autoPollIntervalMinutes) || 30);
+            if (autoPollState?.lastPollAt) {
+              const elapsedMs = Date.now() - Date.parse(autoPollState.lastPollAt);
+              if (Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs < intervalMins * 60_000 - 90_000) {
+                console.log(`[cron] Skipping dispatch: last poll was ${Math.round(elapsedMs / 60000)}m ago (< ${intervalMins}m).`);
+                return;
+              }
+            }
+          } catch {
+            // proceed with default dispatch if settings read fails
+          }
+        }
+
+        const result = await dispatchGitHubWorkflow(env, { mode: 'poll' });
         if (result.ok) {
           console.log(`[cron] Dispatched GitHub Actions poll at ${nowIso}`);
         } else {
