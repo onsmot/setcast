@@ -763,6 +763,7 @@ export async function runTrackedReleasesCheckOnce(): Promise<void> {
 
 export async function runAutoPollOnce(options?: {
   awaitTrackedCheck?: boolean;
+  skipTrackedCheck?: boolean;
   maxEnqueue?: number;
 }): Promise<{ scanned: number; enqueued: number }> {
   const settings = getSettings();
@@ -867,10 +868,12 @@ export async function runAutoPollOnce(options?: {
   }
 
   // Background check for previously published releases missing audio or timecodes
-  if (options?.awaitTrackedCheck) {
-    await runTrackedReleasesCheckOnce();
-  } else {
-    void runTrackedReleasesCheckOnce();
+  if (!options?.skipTrackedCheck) {
+    if (options?.awaitTrackedCheck) {
+      await runTrackedReleasesCheckOnce();
+    } else {
+      void runTrackedReleasesCheckOnce();
+    }
   }
 
   return { scanned: totalScanned, enqueued: totalEnqueued };

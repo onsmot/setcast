@@ -187,7 +187,7 @@ async function main(): Promise<void> {
     const jobIdsBeforePoll = new Set(jobsMap.keys());
     const pollStartedAt = new Date().toISOString();
     const pollResult = await runAutoPollOnce({
-      awaitTrackedCheck: false,
+      skipTrackedCheck: true,
       maxEnqueue,
     });
     saveDbAutoPollState({
@@ -251,16 +251,21 @@ async function main(): Promise<void> {
     await flushCloudWrites();
     await releaseCloudPollLock(pollLockId);
     await disconnectMtprotoClient();
+    console.log('[gh-worker] Соединения закрыты, воркер завершён.');
   }
 }
 
-main().catch((err) => {
-  console.error('[gh-worker] Fatal error:', formatNetworkError(err));
-  if (err instanceof Error && err.stack) {
-    console.error(err.stack);
-    if ((err as any).cause instanceof Error && (err as any).cause.stack) {
-      console.error('Caused by:', (err as any).cause.stack);
+main()
+  .then(() => {
+    process.exit(0);
+  })
+  .catch((err) => {
+    console.error('[gh-worker] Fatal error:', formatNetworkError(err));
+    if (err instanceof Error && err.stack) {
+      console.error(err.stack);
+      if ((err as any).cause instanceof Error && (err as any).cause.stack) {
+        console.error('Caused by:', (err as any).cause.stack);
+      }
     }
-  }
-  process.exit(1);
-});
+    process.exit(1);
+  });

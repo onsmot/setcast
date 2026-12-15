@@ -39,7 +39,10 @@ export async function disconnectMtprotoClient(): Promise<void> {
   const target = cachedEntry;
   cachedEntry = null;
   try {
-    await target.client.disconnect();
+    await Promise.race([
+      target.client.destroy(),
+      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+    ]);
   } catch {
     // ignore disconnect errors
   }
@@ -107,7 +110,7 @@ async function getAuthorizedBotClient(
         cachedEntry = null;
       }
       try {
-        await client.disconnect();
+        await client.destroy();
       } catch {
         // ignore
       }
